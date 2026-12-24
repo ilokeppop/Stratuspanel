@@ -1,100 +1,219 @@
-# Stratus Panel
+<div align="center">
 
-A lightweight game server control panel in the spirit of Pterodactyl: a web **panel** plus **Wings**, a daemon that runs the servers on each machine.
+<img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&customColorList=12,26,42&height=260&section=header&text=STRATUS%20PANEL&fontSize=78&fontAlignY=32&desc=Lightweight%20Game%20Server%20Control%20Panel&descAlignY=58&descSize=24&animation=fadeIn&fontColor=ffffff" width="100%"/>
 
-Both parts are plain Node.js with **no packages to install**: no PHP, MySQL, Redis, Composer or build step. The panel is one process with a built-in SQLite database.
+### ⚡ No PHP. No MySQL. No Redis. No Build Step. Just Node. ⚡
 
+<img src="https://img.shields.io/badge/Node-22.5%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white" />
+<img src="https://img.shields.io/badge/SQLite-Built_In-003B57?style=for-the-badge&logo=sqlite&logoColor=white" />
+<img src="https://img.shields.io/badge/Dependencies-0-2ECC71?style=for-the-badge" />
+<img src="https://img.shields.io/badge/Docker-Optional-2496ED?style=for-the-badge&logo=docker&logoColor=white" />
+<img src="https://img.shields.io/badge/Performance-20k_req%2Fs-FF6B6B?style=for-the-badge" />
+
+<br/><br/>
+
+**A Pterodactyl-style panel + Wings daemon, in plain Node.js.**
+One process. One SQLite DB. Zero bloat.
+
+[🚀 Quick Install](#-install) · [✨ Features](#-features) · [🔒 HTTPS](#-https-with-lets-encrypt) · [🩺 Troubleshooting](#-troubleshooting)
+
+</div>
+
+---
+
+> [!TIP]
+> **TL;DR:** Clone it, run `sudo bash install.sh`, answer a few questions, done. You get a panel, a Wings node, and free HTTPS if you want it.
+
+## 🏗️ How It Works
+
+```text
+ 🌐 Browser ──HTTPS──> 🔒 Caddy (optional) ──> 🎛️ Panel ──HTTP + token──> 🪽 Wings (node 1)
+                                                    │                   └─> 🪽 Wings (node 2) ...
+                                                🗄️ SQLite DB       🎮 runs servers, files, backups
 ```
- Browser ──HTTPS──> Caddy (optional) ──> Panel ──HTTP + token──> Wings (node 1)
-                                           │                  └─> Wings (node 2) ...
-                                       SQLite DB             runs game servers, files, backups
-```
 
-## Features
+| Part | Job |
+| :--- | :--- |
+| 🎛️ **Panel** | Web UI + API. Single Node process. Built-in SQLite. |
+| 🪽 **Wings** | Daemon on each machine. Runs the actual servers. |
+| 🔒 **Caddy** | Optional reverse proxy. Free HTTPS, auto-renewed. |
 
-- **Servers:** start, stop, restart, kill; live console (streamed, not polled); command box; memory and CPU graphs
-- **Files:** browse, edit (up to 512 KiB), upload, download, rename, delete, new folder; jailed to each server's folder
-- **Backups:** create, download, restore, delete (`tar.gz`, 10 per server by default)
-- **Scheduled actions:** every N minutes run a power action, a console command, or a backup
-- **Users:** admin and user roles; admins create servers and nodes; users see only their own servers
-- **Sharing:** give another user access to a server (console, files, backups; not settings, schedules or sharing)
-- **Nodes:** multiple machines, each with live health (version, load, free RAM)
-- **Activity log:** who did what, per server and global
-- **Security:** scrypt password hashing, optional TOTP 2FA, CSRF protection, login rate limiting, strict CSP, HttpOnly SameSite cookies
-- **Docker mode (optional):** each server in its own container with a real memory limit
+---
 
-## Requirements
+## ✨ Features
 
-- Linux with **systemd** (Debian/Ubuntu, Fedora/RHEL, or Arch for the installer)
-- Root access for installation
-- Node.js **22.5+** for the panel (the installer sets this up for you); Wings needs Node 18+
-- `tar` on every node (used for backups)
-- Docker, only if you choose Docker mode
+<div align="center">
 
-## Install
+| 🎮 Servers | 📁 Files | 💾 Backups |
+| :--- | :--- | :--- |
+| Start / stop / restart / kill | Browse, edit up to 512 KiB | Create, download, restore |
+| Live streamed console | Upload, download, rename | `tar.gz`, 10 per server |
+| Command box + graphs | Delete, new folder | One click restore |
 
-Keep `install.sh`, `uninstall.sh`, `panel/` and `wings/` together in one folder, then:
+| ⏰ Schedules | 👥 Users + Sharing | 🖥️ Nodes |
+| :--- | :--- | :--- |
+| Every N minutes | Admin + user roles | Multiple machines |
+| Power action | Users see only their own | Live health: load, RAM |
+| Console command | Share console/files/backups | Version + status |
+
+</div>
+
+| 🔒 Security | 🐳 Docker Mode |
+| :--- | :--- |
+| Scrypt hashing, optional TOTP 2FA | Optional, per-server containers |
+| CSRF protection, rate limiting | Real memory limits |
+| Strict CSP, HttpOnly SameSite cookies | Only when you enable it |
+
+---
+
+## ⚖️ Stratus vs The Heavy Stack
+
+|  | ☁️ Stratus | 🦖 Pterodactyl-style |
+| :--- | :--- | :--- |
+| Stack | Node only | PHP + MySQL + Redis + Composer |
+| Install | `bash install.sh` | Long manual setup |
+| Database | Built-in SQLite | Separate MySQL server |
+| Build step | None | Yes |
+| Footprint | Tiny | Heavy |
+
+> [!IMPORTANT]
+> Stratus is not a Pterodactyl clone with eggs and nests. It is a lean alternative: panel + Wings, nothing else to babysit.
+
+---
+
+## 📋 Requirements
+
+- 🐧 **Linux + systemd**: Debian/Ubuntu, Fedora/RHEL, or Arch for the installer
+- 🔑 **Root** for installation
+- 🟢 **Node.js 22.5+** for the panel. Installer sets it up. Wings needs 18+
+- 📦 **`tar`** on every node, for backups
+- 🐳 **Docker** only if you pick Docker mode
+
+---
+
+## 📦 Install
+
+> [!WARNING]
+> Keep `install.sh`, `uninstall.sh`, `panel/` and `wings/` together in one folder.
 
 ```bash
 sudo bash install.sh
 ```
 
-The installer asks what to install:
+The installer asks:
 
-1. **Panel only**: the web UI and API
-2. **Wings only**: a node that runs servers (for extra machines)
-3. **Both** on this machine
+1. 🎛️ **Panel only**: web UI + API
+2. 🪽 **Wings only**: node for extra machines
+3. 🚀 **Both** on this machine
 
-It then asks for directories, ports, the admin login, whether to use Docker, and whether you want **automatic HTTPS with Caddy** (needs a domain pointing at the server and ports 80 and 443 open). When it finishes it prints the panel URL.
+Then: directories, ports, admin login, Docker on/off, and **free HTTPS with Let's Encrypt**.
 
-Default locations:
+When it finishes, it prints your panel URL. 🎉
+
+### 📍 Default Locations
 
 | What | Where |
-|---|---|
-| Panel code | `/opt/stratus/panel` |
-| Panel database | `/var/lib/stratus/stratus.db` |
-| Panel config | `/etc/stratus/config.json` |
-| Wings code | `/opt/wings` |
-| Server files / backups | `/var/lib/wings/servers/<id>/data`, `/var/lib/wings/backups/<id>` |
-| Wings config | `/etc/wings/config.json` |
-| Services | `stratus-panel`, `wings` (systemd) |
+| :--- | :--- |
+| 🎛️ Panel code | `/opt/stratus/panel` |
+| 🗄️ Panel database | `/var/lib/stratus/stratus.db` |
+| ⚙️ Panel config | `/etc/stratus/config.json` |
+| 🪽 Wings code | `/opt/wings` |
+| 🎮 Server files | `/var/lib/wings/servers/<id>/data` |
+| 💾 Backups | `/var/lib/wings/backups/<id>` |
+| ⚙️ Wings config | `/etc/wings/config.json` |
+| 🧩 Services | `stratus-panel`, `wings` |
 
-### Adding more nodes
+---
 
-On the extra machine run the installer and choose **Wings only**. It prints a URL and a token. In the panel, open **Nodes → Add node** and enter them. Open Wings' port (9090 by default) **only to the panel's IP address**.
+## 🔒 HTTPS with Let's Encrypt
 
-## First steps
+Answer **y** and give a domain. Done.
 
-1. Log in with the admin account you created.
-2. **Nodes**: check your node shows *online*.
-3. **Users**: create accounts for your players or staff.
-4. **Servers → New server**: pick the owner and node, set the memory limit, and give the **start command**, for example:
-   ```
-   java -Xmx2G -jar server.jar nogui
-   ```
-5. Open the server → **Files** → upload your server jar → **Console** → **Start**.
+[Caddy](https://caddyserver.com) becomes your reverse proxy, gets a cert from Let's Encrypt, and renews it automatically. No cron. No certbot babysitting.
 
-The optional *stop command* (for example `stop`) is typed into the console for a clean shutdown. Without it, Wings sends SIGTERM (or `docker stop`).
+It asks for:
 
-## Good to know
+- 🌐 **Domain** pointing at this server, e.g. `panel.example.com`
+- 📧 **Email** (optional) for expiry warnings
+- 🧪 **Staging mode** (optional) for a dry run. Browsers will warn. Re-run with **n** for the real cert.
 
-- **Start commands are not run through a shell.** Quotes work, but pipes, `&&` and `$VARIABLES` do not. If you need them, wrap the command: `sh -c 'cd plugins && ./run.sh'`.
-- **Memory limits are only enforced in Docker mode.** Without Docker the limit is shown in the panel but not enforced. To use Docker, enable it during install and set a **Docker image** on the server; servers without an image run as normal processes.
-- **Stopping Wings stops your servers** (gracefully, up to about 30 seconds each). Restarting the panel does not affect running servers.
-- **Wings talks plain HTTP by default.** Keep it on a private network or firewall it to the panel's IP. You can enable TLS in `/etc/wings/config.json` (see below); use a certificate the panel trusts, because it does not accept self-signed ones.
-- **Passwords:** minimum 8 characters. Sessions last 7 days. After 10 failed logins from one IP in 5 minutes, further attempts are blocked for a while.
+### 🔍 DNS Check
 
-## Configuration
+Before installing anything, it checks your DNS against this server IP:
 
-**Panel** (`/etc/stratus/config.json`):
+| Warning | Fix |
+| :--- | :--- |
+| No DNS records | Create an `A` record to this server |
+| `A` points elsewhere | Let's Encrypt would check the wrong machine |
+| `AAAA` does not match | #1 failure cause. Let's Encrypt prefers IPv6. Fix or delete it |
+| Could not detect IP | Cannot verify automatically |
+
+Press **r** to re-check, **c** to continue anyway, **a** to abort.
+
+> [!CAUTION]
+> Using Cloudflare? Set the record to **DNS only** (grey cloud) until the cert is issued.
+
+It also warns if nginx/Apache is on 80/443, offers to open `ufw`/`firewalld`, and **verifies the cert was really issued**, who issued it, and when it expires.
+
+```bash
+journalctl -u caddy -n 40
+```
+
+Re-running only replaces `/etc/caddy/stratus.caddy`. Your other Caddy sites stay untouched.
+
+---
+
+## 🖥️ Adding More Nodes
+
+On the extra machine: run installer, pick **Wings only**. It prints a URL + token.
+
+In the panel: **Nodes -> Add node** -> paste them in.
+
+> [!WARNING]
+> Open Wings port `9090` **only to the panel IP**. Never to the whole internet.
+
+---
+
+## 🚀 First Steps
+
+1. 🔐 Log in as admin
+2. 🖥️ **Nodes**: confirm it shows *online*
+3. 👥 **Users**: create player/staff accounts
+4. 🎮 **Servers -> New server**: owner, node, memory limit, start command:
+
+```text
+java -Xmx2G -jar server.jar nogui
+```
+
+5. 📁 **Files** -> upload jar -> 💻 **Console** -> **Start**
+
+Optional stop command (`stop`) gives a clean shutdown. Without it, Wings sends SIGTERM or `docker stop`.
+
+---
+
+## 💡 Good to Know
+
+> [!NOTE]
+> **No shell in start commands.** Quotes work, pipes, `&&` and `$VARIABLES` do not. Wrap it: `sh -c 'cd plugins && ./run.sh'`
+
+- 🧠 **Memory limits only enforced in Docker mode.** Without Docker they are display only. Enable Docker + set a Docker image to enforce them.
+- 🛑 **Stopping Wings stops servers** gracefully, up to ~30s each. Restarting the panel does not touch running servers.
+- 🌐 **Wings is plain HTTP by default.** Keep it private or firewall it to the panel IP. TLS is optional in config, and the panel does not accept self-signed certs.
+- 🔑 **Passwords:** min 8 chars. Sessions last 7 days. 10 failed logins from one IP in 5 minutes = temporary block.
+
+---
+
+## ⚙️ Configuration
+
+### 🎛️ Panel: `/etc/stratus/config.json`
 
 ```json
 { "host": "127.0.0.1", "port": 8080, "data_dir": "/var/lib/stratus", "trust_proxy": true }
 ```
 
-Set `trust_proxy` to `true` only when the panel sits behind a reverse proxy (the installer does this for the Caddy setup). It makes the panel trust `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`.
+`trust_proxy: true` only behind a reverse proxy. It trusts `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`.
 
-**Wings** (`/etc/wings/config.json`):
+### 🪽 Wings: `/etc/wings/config.json`
 
 ```json
 {
@@ -105,45 +224,59 @@ Set `trust_proxy` to `true` only when the panel sits behind a reverse proxy (the
 }
 ```
 
-`tls` is optional. After editing either file, restart the service: `sudo systemctl restart stratus-panel` or `sudo systemctl restart wings`.
+`tls` is optional. Restart after editing:
 
-## Command-line tools
+```bash
+sudo systemctl restart stratus-panel
+sudo systemctl restart wings
+```
 
-Run these on the panel machine (adjust the path if you installed elsewhere):
+---
+
+## 🧰 Command-Line Tools
 
 ```bash
 P="sudo -u stratus env STRATUS_CONFIG=/etc/stratus/config.json node --no-warnings /opt/stratus/panel/server.js"
 
-echo 'NEWPASSWORD' | $P --reset-password USERNAME        # reset a password
-echo 'PASSWORD'    | $P --create-admin NEWADMIN           # create an admin
-$P --add-node "Name" http://10.0.0.5:9090 TOKEN           # register a node
+echo 'NEWPASSWORD' | $P --reset-password USERNAME
+echo 'PASSWORD'    | $P --create-admin NEWADMIN
+$P --add-node "Name" http://10.0.0.5:9090 TOKEN
 ```
 
-Passwords are read from standard input so they never appear in the process list. If a user has lost their 2FA device, an admin can reset it in **Users → Reset 2FA**.
+Passwords come from stdin, so they never show in `ps`.
 
-## Operations
+Lost 2FA device? Admin: **Users -> Reset 2FA**.
+
+---
+
+## 🛠️ Operations
 
 ```bash
-journalctl -u stratus-panel -f      # panel logs
-journalctl -u wings -f              # Wings logs
-sudo bash install.sh --update       # install new code from this folder, keep all data
-sudo bash uninstall.sh              # remove (asks before deleting data)
+journalctl -u stratus-panel -f
+journalctl -u wings -f
+sudo bash install.sh --update
+sudo bash uninstall.sh
 ```
 
-**Back up the panel:** stop it (`systemctl stop stratus-panel`), copy `/var/lib/stratus/` (the database uses WAL files, so copy the whole folder), then start it again. Game server files and their backups live on each node under Wings' data directory.
+💾 **Panel backup:** `systemctl stop stratus-panel`, copy the whole `/var/lib/stratus/` folder (WAL files included), start again.
 
-## Troubleshooting
+---
 
-| Symptom | Check |
-|---|---|
-| Node shows *offline* | Is `wings` running? Does the URL include the right port? Is the token identical on both sides? Is the firewall open to the panel's IP? |
-| "node is unreachable" (502) | Same as above; the panel could not connect to Wings |
-| Server will not start | Open the console: Wings prints the reason (`could not start: ...`, or the program's own error). Check the start command and that the files exist |
-| Docker mode does nothing | Servers need a Docker image set; the `wings` user must be in the `docker` group (the installer does this) |
-| Cannot log in behind a proxy | Make sure `trust_proxy` is `true` and the proxy sends `X-Forwarded-Proto` and `X-Forwarded-Host` |
-| Panel will not start | `journalctl -u stratus-panel -n 50`; it needs Node 22.5+ (`node -v`) |
+## 🩺 Troubleshooting
 
-## Run it by hand (for development)
+| Symptom | Check this first |
+| :--- | :--- |
+| 🔴 Node *offline* | Is `wings` running? Right port? Same token both sides? Firewall open to panel IP? |
+| 🔴 502 unreachable | Same as above. Panel cannot reach Wings. |
+| 🎮 Server will not start | Open console. Wings prints `could not start: ...`. Check command + files exist. |
+| 🐳 Docker does nothing | Server needs a Docker image. `wings` user must be in `docker` group. |
+| 🔒 Cert not issued | DNS wrong/missing, stray `AAAA`, ports 80/443 blocked, or another web server there. Fix DNS, Caddy retries alone. |
+| 🔐 Cannot log in behind proxy | `trust_proxy: true` + proxy sends forwarded headers. |
+| 💥 Panel will not start | `journalctl -u stratus-panel -n 50` + `node -v` needs 22.5+. |
+
+---
+
+## 🧪 Run It By Hand
 
 ```bash
 mkdir -p /tmp/stratus && cd /tmp/stratus
@@ -157,19 +290,39 @@ STRATUS_CONFIG=panel.json node --no-warnings /path/to/panel/server.js
 # open http://127.0.0.1:8080
 ```
 
-## API in brief
+---
 
-The UI is a client of a JSON API under `/api` (cookie session plus an `X-CSRF-Token` header on every write). Wings has its own token-protected API used only by the panel.
+## 🔌 API in Brief
 
-- Panel: `/api/login`, `/api/me`, `/api/servers[/:id[/power|command|console|files|upload|download|backups|subusers|schedules]]`, `/api/nodes`, `/api/users`, `/api/activity`, `/api/account/...`
-- Wings: `/health`, `/servers`, `/servers/:id[/power|command|console|files|upload|download|backups]`
+Panel API under `/api` uses cookie session + `X-CSRF-Token` on every write. Wings API is token-protected and panel-only.
 
-## Status and limitations
+- **Panel:** `/api/login`, `/api/me`, `/api/servers[/:id[/power|command|console|files|upload|download|backups|subusers|schedules]]`, `/api/nodes`, `/api/users`, `/api/activity`, `/api/account/...`
+- **Wings:** `/health`, `/servers`, `/servers/:id[/power|command|console|files|upload|download|backups]`
 
-**Tested:** the panel and Wings together over their full API (permissions, 2FA, CSRF, live console, file jail, upload/download, backups), and the web UI in a headless browser. A local benchmark on one CPU core reached roughly 20,000 requests/second for the session check and page load.
+---
 
-**Not tested:** the installer itself on a real server (systemd, package installation, Caddy setup), Docker mode, and ARM machines. Please test on a spare server first.
+## 📊 Status and Limitations
 
-**Not included (compared with Pterodactyl):** eggs/nests and port allocation, extra per-server databases, an application API with keys, fine-grained subuser permissions, email, 2FA recovery codes.
+✅ **Tested:** Full panel + Wings API, permissions, 2FA, CSRF, live console, file jail, upload/download, backups. Web UI in headless browser. DNS logic vs simulated answers. ~20,000 req/s on 1 core for session check + page load.
 
-Wings runs each server as a normal process under the `wings` user, so servers on the same node can read each other's files unless you use Docker mode. Only give *admin* to people you trust: the start command you set for a server is executed on the node.
+⚠️ **Not tested yet:** Installer on a real server, Docker mode, ARM machines.
+
+> [!WARNING]
+> Test on a spare server first. Use staging mode for HTTPS.
+
+**Not included vs Pterodactyl:** Eggs/nests, port allocation, per-server databases, app API keys, fine-grained subuser perms, email, 2FA recovery codes.
+
+> [!CAUTION]
+> Wings runs servers as normal processes under the `wings` user. On the same node, servers can read each other files unless you use Docker mode. Only give admin to people you trust. The start command runs on the node.
+
+---
+
+<div align="center">
+
+<img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&customColorList=12,26,42&height=140&section=footer&text=STRATUS%20PANEL&fontSize=36&fontColor=ffffff&desc=Lightweight.%20No%20dependencies.%20Just%20Node.&descSize=16" width="100%"/>
+
+<img src="https://img.shields.io/badge/Built_with-Node.js-339933?style=for-the-badge&logo=nodedotjs&logoColor=white" />
+<img src="https://img.shields.io/badge/Powered_by-SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white" />
+<img src="https://img.shields.io/badge/HTTPS_by-Caddy-1F88C0?style=for-the-badge" />
+
+</div>
