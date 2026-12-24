@@ -1,0 +1,313 @@
+#!/usr/bin/env node
+'use strict';
+// Wings - node daemon for Stratus Panel. Zero dependencies, Node >= 18.
+// Runs game servers as real processes (or Docker containers), streams consoles
+// over SSE, and offers a jailed file manager plus backups.
+const http = require('node:http'), https = require('node:https'), fs = require('node:fs'), path = require('node:path');
+const os = require('node:os'), crypto = require('node:crypto');
+const { spawn, execFile } = require('node:child_process');
+
+const VERSION = '1.0.0';
+const CFG = JSON.parse(fs.readFileSync(process.env.WINGS_CONFIG || '/etc/wings/config.json', 'utf8'));
+const TOKEN = Buffer.from(CFG.token);
+const ROOT = path.join(CFG.data_dir || '/var/lib/wings', 'servers');
+const BACKUPS = path.join(CFG.data_dir || '/var/lib/wings', 'backups');
+const DOCKER = !!CFG.docker;
+const MAX_UPLOAD = (CFG.max_upload_mb || 512) * 1048576;
+const MAX_EDIT = 512 * 1024, LOG_MAX = 500, MAX_BACKUPS = CFG.max_backups || 10;
+const ID_RE = /^[a-z0-9]{1,24}$/;
+fs.mkdirSync(ROOT, { recursive: true }); fs.mkdirSync(BACKUPS, { recursive: true });
+
+const servers = new Map();
+const startedAt = Date.now();
+
+// ---------------------------------------------------------------- helpers
+function splitArgs(s) {                      // minimal shell-like tokenizer (quotes, no expansion)
+  const out = []; let cur = '', q = null, has = false;
+  for (const ch of String(s)) {
+    if (q) { if (ch === q) q = null; else cur += ch; }
+    else if (ch === '"' || ch === "'") { q = ch; has = true; }
+    else if (/\s/.test(ch)) { if (cur || has) { out.push(cur); cur = ''; has = false; } }
+    else cur += ch;
+  }
+  if (cur || has) out.push(cur);
+  return out;
+}
+const run = (cmd, args, opts = {}) => new Promise((res) =>
+  execFile(cmd, args, { timeout: 15000, ...opts }, (err, stdout, stderr) => res({ err, stdout: String(stdout), stderr: String(stderr) })));
+
+class Srv {
+  constructor(id) {
+    this.id = id; this.dir = path.join(ROOT, id); this.data = path.join(this.dir, 'data');
+    this.cfg = {}; this.proc = null; this.log = []; this.clients = new Set();
+    this.stats = { mem: 0, cpu: 0 }; this.lastTicks = null; this.exitWaiters = [];
+    fs.mkdirSync(this.data, { recursive: true });
+  }
+  get running() { return !!this.proc; }
+  get dockerMode() { return DOCKER && !!this.cfg.image; }
+  get container() { return 'stratus-' + this.id; }
+  loadCfg() { try { this.cfg = JSON.parse(fs.readFileSync(path.join(this.dir, 'config.json'), 'utf8')); } catch { this.cfg = {}; } }
+  saveCfg(c) {
+    this.cfg = { cmd: String(c.cmd || ''), image: String(c.image || ''), memory: Math.max(64, parseInt(c.memory) || 1024), stop_cmd: String(c.stop_cmd || '') };
+    fs.writeFileSync(path.join(this.dir, 'config.json'), JSON.stringify(this.cfg));
+  }
+  say(line) {
+    this.log.push(line); if (this.log.length > LOG_MAX) this.log.shift();
+    this.broadcast('line', line);
+  }
+  broadcast(ev, data) {
+    const msg = `event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const r of this.clients) r.write(msg);
+  }
+  status() { return { status: this.running ? 'running' : 'offline', mem: this.stats.mem, cpu: this.stats.cpu }; }
+
+  async start() {
+    if (this.running) return;
+    if (!this.cfg.cmd) return this.say('[wings] no start command configured');
+    const argv = splitArgs(this.cfg.cmd);
+    let p;
+    try {
+      if (this.dockerMode) {
+        await run('docker', ['rm', '-f', this.container]);
+        p = spawn('docker', ['run', '-i', '--rm', '--name', this.container, '-m', this.cfg.memory + 'm',
+          '-v', this.data + ':/data', '-w', '/data', this.cfg.image, ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
+      } else {
+        p = spawn(argv[0], argv.slice(1), { cwd: this.data, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      }
+    } catch (e) { return this.say('[wings] could not start: ' + e.message); }
+    this.proc = p; this.lastTicks = null; this.stats = { mem: 0, cpu: 0 };
+    this.say('[wings] server started');
+    const pump = (stream) => { let buf = ''; stream.setEncoding('utf8'); stream.on('data', (d) => {
+      buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { this.say(buf.slice(0, i).replace(/\r$/, '')); buf = buf.slice(i + 1); }
+      if (buf.length > 65536) { this.say(buf); buf = ''; } }); };
+    pump(p.stdout); pump(p.stderr);
+    p.stdin.on('error', () => {});
+    p.on('error', (e) => this.say('[wings] process error: ' + e.message));
+    p.on('close', (code, sig) => {
+      if (this.proc === p) this.proc = null;
+      this.stats = { mem: 0, cpu: 0 };
+      this.say(`[wings] process exited (${sig || 'code ' + code})`);
+      this.broadcast('stats', this.status());
+      for (const w of this.exitWaiters.splice(0)) w();
+    });
+    this.broadcast('stats', this.status());
+  }
+  waitExit(ms) {
+    return new Promise((res) => { if (!this.running) return res(true);
+      const t = setTimeout(() => { const i = this.exitWaiters.indexOf(done); if (i >= 0) this.exitWaiters.splice(i, 1); res(false); }, ms);
+      const done = () => { clearTimeout(t); res(true); }; this.exitWaiters.push(done); });
+  }
+  async stop() {
+    if (!this.running) return;
+    this.say('[wings] stopping...');
+    try {
+      if (this.cfg.stop_cmd) this.proc.stdin.write(this.cfg.stop_cmd + '\n');
+      else if (this.dockerMode) run('docker', ['stop', '-t', '30', this.container], { timeout: 45000 });
+      else process.kill(-this.proc.pid, 'SIGTERM');
+    } catch {}
+    if (!(await this.waitExit(30000))) { this.say('[wings] did not stop in time, killing'); await this.kill(); }
+  }
+  async kill() {
+    if (!this.running) return;
+    try { if (this.dockerMode) await run('docker', ['kill', this.container]); else process.kill(-this.proc.pid, 'SIGKILL'); }
+    catch { try { this.proc.kill('SIGKILL'); } catch {} }
+    await this.waitExit(10000);
+  }
+  command(text) {
+    if (!this.running) return false;
+    try { this.proc.stdin.write(text + '\n'); this.say('> ' + text); return true; } catch { return false; }
+  }
+
+  // jail: resolve through symlinks and make sure the result stays inside data/
+  safe(rel, mustExist = true) {
+    const base = fs.realpathSync(this.data);
+    const want = path.resolve(base, '.' + path.sep + String(rel || '').replace(/^\/+/, ''));
+    let probe = want;
+    while (!fs.existsSync(probe)) { if (mustExist) throw httpErr(404, 'not found'); probe = path.dirname(probe); }
+    const real = fs.realpathSync(probe);
+    if (real !== base && !real.startsWith(base + path.sep)) throw httpErr(400, 'path outside the server folder');
+    return { full: path.join(real, path.relative(probe, want)), base, rel: path.relative(base, path.join(real, path.relative(probe, want))).split(path.sep).join('/') };
+  }
+}
+const httpErr = (code, message) => Object.assign(new Error(message), { code });
+function getSrv(id, create) {
+  if (!ID_RE.test(id)) return null;
+  let s = servers.get(id);
+  if (!s && create) { s = new Srv(id); servers.set(id, s); }
+  return s || null;
+}
+
+// ----------------------------------------------------------------- stats
+const TICKS = 100;
+setInterval(() => {
+  const nat = [...servers.values()].filter((s) => s.running && !s.dockerMode);
+  if (nat.length) {
+    const groups = new Map();
+    try { for (const pid of fs.readdirSync('/proc')) {
+      if (!/^\d+$/.test(pid)) continue;
+      let st; try { st = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch { continue; }
+      const f = st.slice(st.lastIndexOf(')') + 2).split(' ');           // fields after "(comm) "
+      const pgrp = +f[2], ticks = +f[11] + +f[12], rss = +f[21];
+      const g = groups.get(pgrp) || { ticks: 0, rss: 0 }; g.ticks += ticks; g.rss += rss; groups.set(pgrp, g);
+    } } catch {}
+    const now = Date.now();
+    for (const s of nat) {
+      const g = groups.get(s.proc.pid); if (!g) continue;
+      if (s.lastTicks) s.stats.cpu = Math.max(0, Math.round(((g.ticks - s.lastTicks.t) / TICKS) / ((now - s.lastTicks.at) / 1000) * 100));
+      s.lastTicks = { t: g.ticks, at: now }; s.stats.mem = Math.round(g.rss * 4096 / 1048576);
+    }
+  }
+  for (const s of servers.values()) if (s.running && s.clients.size) s.broadcast('stats', s.status());
+}, 2000).unref();
+setInterval(async () => {
+  for (const s of servers.values()) if (s.running && s.dockerMode) {
+    const { stdout } = await run('docker', ['stats', '--no-stream', '--format', '{{.MemUsage}}|{{.CPUPerc}}', s.container]);
+    const m = stdout.trim().match(/^([\d.]+)\s*([KMG]?i?B)/), c = stdout.split('|')[1];
+    if (m) s.stats.mem = Math.round(parseFloat(m[1]) * ({ B: 1 / 1048576, KiB: 1 / 1024, MiB: 1, GiB: 1024 }[m[2]] || 1));
+    if (c) s.stats.cpu = Math.round(parseFloat(c) || 0);
+  }
+}, 5000).unref();
+
+// ------------------------------------------------------------- file ops
+function filesOp(s, b) {
+  const op = b.op;
+  if (op === 'list') {
+    const { full, base, rel } = s.safe(b.path);
+    if (!fs.statSync(full).isDirectory()) throw httpErr(400, 'not a folder');
+    const items = fs.readdirSync(full, { withFileTypes: true }).map((d) => {
+      let st = null; try { st = fs.statSync(path.join(full, d.name)); } catch {}
+      return { name: d.name, dir: !!st && st.isDirectory(), size: st && st.isFile() ? st.size : 0, mtime: st ? Math.floor(st.mtimeMs) : 0, rel: (rel ? rel + '/' : '') + d.name };
+    }).sort((a, c) => (c.dir - a.dir) || a.name.toLowerCase().localeCompare(c.name.toLowerCase()));
+    return { path: rel, parent: full === base ? null : (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : ''), items };
+  }
+  if (op === 'read') {
+    const { full } = s.safe(b.path); const st = fs.statSync(full);
+    if (!st.isFile()) throw httpErr(400, 'not a file');
+    if (st.size > MAX_EDIT) throw httpErr(413, 'file too large to edit (limit 512 KiB)');
+    return { content: fs.readFileSync(full, 'utf8') };
+  }
+  if (op === 'write') {
+    const { full, base } = s.safe(b.path, false); const content = String(b.content ?? '');
+    if (full === base || (fs.existsSync(full) && fs.statSync(full).isDirectory())) throw httpErr(400, 'that path is a folder');
+    if (Buffer.byteLength(content) > MAX_EDIT) throw httpErr(413, 'content too large (limit 512 KiB)');
+    fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, content); return { ok: true };
+  }
+  if (op === 'mkdir') { const { full } = s.safe(b.path, false); fs.mkdirSync(full, { recursive: true }); return { ok: true }; }
+  if (op === 'delete') {
+    const { full, base } = s.safe(b.path); if (full === base) throw httpErr(400, 'cannot delete the server root');
+    fs.rmSync(full, { recursive: true, force: true }); return { ok: true };
+  }
+  if (op === 'rename') {
+    const a = s.safe(b.from), t = s.safe(b.to, false); if (a.full === a.base) throw httpErr(400, 'cannot move the server root');
+    if (fs.existsSync(t.full)) throw httpErr(409, 'destination exists');
+    fs.mkdirSync(path.dirname(t.full), { recursive: true }); fs.renameSync(a.full, t.full); return { ok: true };
+  }
+  throw httpErr(400, 'bad op');
+}
+
+// -------------------------------------------------------------- backups
+const bdir = (s) => path.join(BACKUPS, s.id);
+const BK_RE = /^[A-Za-z0-9._-]{1,80}\.tar\.gz$/;
+function listBackups(s) {
+  try { return fs.readdirSync(bdir(s)).filter((f) => BK_RE.test(f)).map((f) => { const st = fs.statSync(path.join(bdir(s), f)); return { file: f, size: st.size, mtime: Math.floor(st.mtimeMs) }; }).sort((a, b) => b.mtime - a.mtime); }
+  catch { return []; }
+}
+async function createBackup(s, label) {
+  fs.mkdirSync(bdir(s), { recursive: true });
+  if (listBackups(s).length >= MAX_BACKUPS) throw httpErr(409, `backup limit reached (${MAX_BACKUPS}); delete one first`);
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '').replace('T', '-');
+  const safeLabel = String(label || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 30);
+  const file = `${stamp}${safeLabel ? '-' + safeLabel : ''}.tar.gz`, tmp = path.join(bdir(s), file + '.part');
+  const r = await run('tar', ['-czf', tmp, '-C', s.data, '.'], { timeout: 3600000 });
+  if (r.err && !fs.existsSync(tmp)) throw httpErr(500, 'tar failed: ' + r.stderr.slice(0, 200));
+  fs.renameSync(tmp, path.join(bdir(s), file)); return { file };
+}
+async function restoreBackup(s, file) {
+  if (s.running) throw httpErr(409, 'stop the server before restoring');
+  if (!BK_RE.test(file) || !fs.existsSync(path.join(bdir(s), file))) throw httpErr(404, 'backup not found');
+  for (const n of fs.readdirSync(s.data)) fs.rmSync(path.join(s.data, n), { recursive: true, force: true });
+  const r = await run('tar', ['-xzf', path.join(bdir(s), file), '-C', s.data], { timeout: 3600000 });
+  if (r.err) throw httpErr(500, 'restore failed: ' + r.stderr.slice(0, 200));
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------- server
+const send = (res, obj, code = 200) => { const d = JSON.stringify(obj); res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(d) }); res.end(d); };
+const readJson = (req, limit = 2 * 1048576) => new Promise((resolve, reject) => {
+  let n = 0; const chunks = [];
+  req.on('data', (c) => { n += c.length; if (n > limit) { reject(httpErr(413, 'body too large')); req.destroy(); } else chunks.push(c); });
+  req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks)) : {}); } catch { reject(httpErr(400, 'bad json')); } });
+  req.on('error', reject);
+});
+const authed = (req) => { const got = Buffer.from(req.headers.authorization || ''); const want = Buffer.concat([Buffer.from('Bearer '), TOKEN]);
+  return got.length === want.length && crypto.timingSafeEqual(got, want); };
+
+async function handle(req, res) {
+  if (!authed(req)) return send(res, { error: 'unauthorized' }, 401);
+  const url = new URL(req.url, 'http://x'); const p = url.pathname.split('/').filter(Boolean); const q = url.searchParams, m = req.method;
+  if (p[0] === 'health' && m === 'GET') return send(res, { ok: true, version: VERSION, uptime: Math.floor((Date.now() - startedAt) / 1000),
+    load: os.loadavg()[0], cpus: os.cpus().length, memTotal: Math.floor(os.totalmem() / 1048576), memFree: Math.floor(os.freemem() / 1048576), servers: servers.size, docker: DOCKER });
+  if (p[0] !== 'servers') return send(res, { error: 'not found' }, 404);
+  if (p.length === 1 && m === 'GET') return send(res, { servers: [...servers.values()].map((s) => ({ id: s.id, ...s.status() })) });
+  const s = getSrv(p[1], m === 'POST' && p.length === 2);
+  if (!s) return send(res, { error: 'unknown server' }, 404);
+  const sub = p[2];
+
+  if (p.length === 2) {
+    if (m === 'GET') return send(res, { ...s.status(), lines: s.log.slice(-200) });
+    if (m === 'POST') { s.saveCfg(await readJson(req)); return send(res, { ok: true }); }
+    if (m === 'DELETE') { await s.kill(); if (q.get('purge') === '1') { fs.rmSync(s.dir, { recursive: true, force: true }); fs.rmSync(bdir(s), { recursive: true, force: true }); } servers.delete(s.id); return send(res, { ok: true }); }
+  }
+  if (sub === 'console' && m === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+    res.write(`event: backlog\ndata: ${JSON.stringify(s.log)}\n\nevent: stats\ndata: ${JSON.stringify(s.status())}\n\n`);
+    s.clients.add(res); const hb = setInterval(() => res.write(': hb\n\n'), 15000);
+    req.on('close', () => { clearInterval(hb); s.clients.delete(res); }); return;
+  }
+  if (sub === 'power' && m === 'POST') {
+    const a = (await readJson(req)).action;
+    if (a === 'start') await s.start(); else if (a === 'stop') await s.stop(); else if (a === 'kill') await s.kill();
+    else if (a === 'restart') { await s.stop(); await s.start(); } else return send(res, { error: 'bad action' }, 400);
+    return send(res, { ok: true });
+  }
+  if (sub === 'command' && m === 'POST') return s.command(String((await readJson(req)).command || '')) ? send(res, { ok: true }) : send(res, { error: 'server is not running' }, 409);
+  if (sub === 'files' && m === 'POST') return send(res, filesOp(s, await readJson(req)));
+  if (sub === 'upload' && m === 'PUT') {
+    const name = String(q.get('name') || '').replace(/[\\/]/g, ''); if (!name || name === '.' || name === '..') throw httpErr(400, 'bad file name');
+    const dir = s.safe(q.get('path') || '', true); const target = s.safe((dir.rel ? dir.rel + '/' : '') + name, false);
+    let n = 0; const out = fs.createWriteStream(target.full);
+    return new Promise((resolve) => {
+      const fail = (code, msg) => { out.destroy(); fs.rm(target.full, { force: true }, () => {}); if (!res.headersSent) send(res, { error: msg }, code); resolve(); };
+      req.on('data', (c) => { n += c.length; if (n > MAX_UPLOAD) { req.destroy(); fail(413, 'file too large'); } });
+      req.on('error', () => fail(400, 'upload aborted')); out.on('error', () => fail(500, 'write failed'));
+      out.on('finish', () => { send(res, { ok: true, size: n }); resolve(); }); req.pipe(out);
+    });
+  }
+  if (sub === 'download' && m === 'GET') {
+    const { full } = s.safe(q.get('path')); const st = fs.statSync(full); if (!st.isFile()) throw httpErr(400, 'not a file');
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': st.size, 'Content-Disposition': `attachment; filename="${path.basename(full).replace(/["\r\n]/g, '')}"` });
+    return fs.createReadStream(full).pipe(res);
+  }
+  if (sub === 'backups') {
+    if (m === 'GET' && !p[3]) return send(res, { backups: listBackups(s), limit: MAX_BACKUPS });
+    if (m === 'POST' && !p[3]) return send(res, await createBackup(s, (await readJson(req)).label));
+    if (m === 'POST' && p[3] === 'restore') return send(res, await restoreBackup(s, String((await readJson(req)).file || '')));
+    if (m === 'DELETE') { const f = String(q.get('file') || ''); if (!BK_RE.test(f)) throw httpErr(400, 'bad file'); fs.rmSync(path.join(bdir(s), f), { force: true }); return send(res, { ok: true }); }
+    if (m === 'GET' && p[3] === 'download') { const f = String(q.get('file') || ''); if (!BK_RE.test(f) || !fs.existsSync(path.join(bdir(s), f))) throw httpErr(404, 'not found');
+      const full = path.join(bdir(s), f); res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Length': fs.statSync(full).size, 'Content-Disposition': `attachment; filename="${f}"` }); return fs.createReadStream(full).pipe(res); }
+  }
+  send(res, { error: 'not found' }, 404);
+}
+const onRequest = (req, res) => handle(req, res).catch((e) => { if (!res.headersSent) send(res, { error: e.message || 'error' }, e.code >= 400 && e.code < 600 ? e.code : (e.code === 'ENOENT' ? 404 : 500)); else res.end(); });
+
+for (const id of fs.readdirSync(ROOT)) if (ID_RE.test(id) && fs.statSync(path.join(ROOT, id)).isDirectory()) getSrv(id, true).loadCfg();
+const server = CFG.tls ? https.createServer({ cert: fs.readFileSync(CFG.tls.cert), key: fs.readFileSync(CFG.tls.key) }, onRequest) : http.createServer(onRequest);
+server.keepAliveTimeout = 65000; server.requestTimeout = 0;
+server.listen(CFG.port || 9090, CFG.host || '127.0.0.1', () => console.log(`Wings ${VERSION} listening on ${CFG.host || '127.0.0.1'}:${CFG.port || 9090} (docker=${DOCKER}, tls=${!!CFG.tls})`));
+
+let closing = false;
+async function shutdown() {
+  if (closing) return; closing = true; console.log('Shutting down: stopping servers...');
+  await Promise.all([...servers.values()].map((s) => s.stop().catch(() => {}))); process.exit(0);
+}
+process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);
