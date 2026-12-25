@@ -17,3 +17,10 @@ button.g,.btn.g{background:#475467}button.s{background:var(--ok)}button.k{backgr
 canvas{width:100%;height:70px;display:block}.err{color:var(--bad)}.ok{color:var(--ok)}.toast{position:fixed;bottom:18px;right:18px;background:var(--card);border:1px solid var(--line);padding:10px 14px;border-radius:8px;z-index:9;max-width:340px}
 .login{max-width:340px;margin:12vh auto}.bar{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}.bar input{width:auto;flex:1;min-width:140px}
 .pill{font-size:11px;padding:2px 8px;border-radius:99px;background:var(--line);color:var(--mut)}.crumb{color:var(--acc);cursor:pointer}.link{cursor:pointer}.link:hover{text-decoration:underline}
+.chk{display:inline-flex;align-items:center;gap:6px;margin:3px 10px 3px 0;cursor:pointer}.cb{width:auto;margin:0}
+.sub{margin:10px 0 0;background:var(--bg)}.perms .grid{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
+.allocs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}.alloc.used{background:var(--acc);color:#fff}.alloc .x{color:var(--bad);text-decoration:none;font-weight:700}
+.varrow{display:grid;grid-template-columns:1fr 1fr 2fr 1fr auto auto;gap:6px}.varrow input{margin:0}
+code{background:var(--in);border:1px solid var(--line);padding:2px 6px;border-radius:4px;word-break:break-all}code.secret{display:block;padding:10px;margin:8px 0;font-size:13px}
+.newkey{border-color:var(--ok)}.addr{margin-left:10px;font-weight:400}.dbrow input{margin-top:6px}
+@media (max-width:700px){.varrow{grid-template-columns:1fr}}

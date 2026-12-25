@@ -4,7 +4,7 @@
 // Runs game servers as real processes (or Docker containers), streams consoles
 // over SSE, and offers a jailed file manager plus backups.
 const http = require('node:http'), https = require('node:https'), fs = require('node:fs'), path = require('node:path');
-const os = require('node:os'), crypto = require('node:crypto');
+const os = require('node:os'), crypto = require('node:crypto'), net = require('node:net'), dns = require('node:dns');
 const { spawn, execFile } = require('node:child_process');
 
 const VERSION = '1.0.0';
@@ -16,6 +16,8 @@ const DOCKER = !!CFG.docker;
 const MAX_UPLOAD = (CFG.max_upload_mb || 512) * 1048576;
 const MAX_EDIT = 512 * 1024, LOG_MAX = 500, MAX_BACKUPS = CFG.max_backups || 10;
 const ID_RE = /^[a-z0-9]{1,24}$/;
+const MAX_DL = (CFG.max_download_mb || 1024) * 1048576;
+const BAD_ENV = /^(PATH|HOME|SHELL|IFS|ENV|BASH_ENV|NODE_OPTIONS|LD_.*)$/;
 fs.mkdirSync(ROOT, { recursive: true }); fs.mkdirSync(BACKUPS, { recursive: true });
 
 const servers = new Map();
@@ -48,7 +50,11 @@ class Srv {
   get container() { return 'stratus-' + this.id; }
   loadCfg() { try { this.cfg = JSON.parse(fs.readFileSync(path.join(this.dir, 'config.json'), 'utf8')); } catch { this.cfg = {}; } }
   saveCfg(c) {
-    this.cfg = { cmd: String(c.cmd || ''), image: String(c.image || ''), memory: Math.max(64, parseInt(c.memory) || 1024), stop_cmd: String(c.stop_cmd || '') };
+    const env = {};
+    for (const [k, v] of Object.entries(c.env || {})) if (/^[A-Z][A-Z0-9_]{0,39}$/.test(k) && !BAD_ENV.test(k)) env[k] = String(v).replace(/\0/g, '').slice(0, 1000);
+    const ports = (Array.isArray(c.ports) ? c.ports : []).filter((p) => p && Number.isInteger(p.port) && p.port > 0 && p.port < 65536)
+      .map((p) => ({ ip: /^([0-9.]+|[0-9a-fA-F:]+)$/.test(p.ip || '') ? p.ip : '0.0.0.0', port: p.port })).slice(0, 64);
+    this.cfg = { cmd: String(c.cmd || ''), image: String(c.image || ''), memory: Math.max(64, parseInt(c.memory) || 1024), stop_cmd: String(c.stop_cmd || ''), env, ports };
     fs.writeFileSync(path.join(this.dir, 'config.json'), JSON.stringify(this.cfg));
   }
   say(line) {
@@ -64,15 +70,18 @@ class Srv {
   async start() {
     if (this.running) return;
     if (!this.cfg.cmd) return this.say('[wings] no start command configured');
-    const argv = splitArgs(this.cfg.cmd);
+    const argv = splitArgs(this.cfg.cmd), env = this.cfg.env || {}, ports = this.cfg.ports || [];
+    if (!this.dockerMode) for (const pt of ports) if (!(await portFree(pt))) return this.say(`[wings] port ${pt.port} is already in use on this machine; not starting`);
     let p;
     try {
       if (this.dockerMode) {
         await run('docker', ['rm', '-f', this.container]);
-        p = spawn('docker', ['run', '-i', '--rm', '--name', this.container, '-m', this.cfg.memory + 'm',
-          '-v', this.data + ':/data', '-w', '/data', this.cfg.image, ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
+        const pub = ports.flatMap((pt) => { const ip = pt.ip === '0.0.0.0' ? '' : (pt.ip.includes(':') ? `[${pt.ip}]:` : pt.ip + ':'); return ['-p', `${ip}${pt.port}:${pt.port}/tcp`, '-p', `${ip}${pt.port}:${pt.port}/udp`]; });
+        p = spawn('docker', ['run', '-i', '--rm', '--name', this.container, '-m', this.cfg.memory + 'm', '-v', this.data + ':/data', '-w', '/data',
+          ...Object.entries(env).flatMap(([k, v]) => ['-e', `${k}=${v}`]), ...pub, this.cfg.image, ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
       } else {
-        p = spawn(argv[0], argv.slice(1), { cwd: this.data, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        p = spawn(argv[0], argv.slice(1), { cwd: this.data, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
+          env: { PATH: process.env.PATH, HOME: this.data, LANG: 'C.UTF-8', TERM: 'xterm', ...env } });
       }
     } catch (e) { return this.say('[wings] could not start: ' + e.message); }
     this.proc = p; this.lastTicks = null; this.stats = { mem: 0, cpu: 0 };
@@ -128,6 +137,37 @@ class Srv {
     if (real !== base && !real.startsWith(base + path.sep)) throw httpErr(400, 'path outside the server folder');
     return { full: path.join(real, path.relative(probe, want)), base, rel: path.relative(base, path.join(real, path.relative(probe, want))).split(path.sep).join('/') };
   }
+}
+const portFree = (pt) => new Promise((res) => {
+  const t = net.createServer(); t.once('error', (e) => res(e.code !== 'EADDRINUSE')); t.once('listening', () => t.close(() => res(true)));
+  t.listen({ port: pt.port, host: pt.ip === '0.0.0.0' ? undefined : pt.ip, exclusive: true });
+});
+function isPrivateIp(ip) {
+  const m = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i); if (m) ip = m[1];
+  if (net.isIPv4(ip)) { const [a, b] = ip.split('.').map(Number); return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127); }
+  const l = ip.toLowerCase(); return l === '::1' || l === '::' || l.startsWith('fc') || l.startsWith('fd') || l.startsWith('fe8') || l.startsWith('fe9') || l.startsWith('fea') || l.startsWith('feb');
+}
+// https-only downloader that refuses private/loopback targets (checked at connect time, so DNS tricks do not help)
+function download(urlStr, dest, hops = 0) {
+  return new Promise((resolve, reject) => {
+    let u; try { u = new URL(urlStr); } catch { return reject(httpErr(400, 'bad download url')); }
+    if (u.protocol !== 'https:') return reject(httpErr(400, 'only https downloads are allowed'));
+    const lookup = (host, opts, cb) => dns.lookup(host, opts, (err, addr, fam) => {
+      if (err) return cb(err);
+      for (const a of (Array.isArray(addr) ? addr : [{ address: addr }])) if (!CFG.allow_private_downloads && isPrivateIp(a.address)) return cb(new Error('blocked: private address'));
+      cb(null, addr, fam);
+    });
+    const req = https.get(u, { lookup, headers: { 'User-Agent': 'Stratus-Wings/' + VERSION }, timeout: 30000 }, (r) => {
+      if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) { r.resume(); if (hops >= 5) return reject(httpErr(400, 'too many redirects')); return resolve(download(new URL(r.headers.location, u).href, dest, hops + 1)); }
+      if (r.statusCode !== 200) { r.resume(); return reject(httpErr(502, `download failed: HTTP ${r.statusCode}`)); }
+      let n = 0; const out = fs.createWriteStream(dest + '.part');
+      const fail = (e) => { out.destroy(); fs.rm(dest + '.part', { force: true }, () => {}); reject(e); };
+      r.on('data', (c) => { n += c.length; if (n > MAX_DL) { r.destroy(); fail(httpErr(413, 'download too large')); } });
+      r.on('error', () => fail(httpErr(502, 'download interrupted'))); out.on('error', () => fail(httpErr(500, 'write failed')));
+      out.on('finish', () => { fs.renameSync(dest + '.part', dest); resolve(n); }); r.pipe(out);
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout'))); req.on('error', (e) => reject(httpErr(502, 'download failed: ' + e.message)));
+  });
 }
 const httpErr = (code, message) => Object.assign(new Error(message), { code });
 function getSrv(id, create) {
@@ -271,6 +311,17 @@ async function handle(req, res) {
     return send(res, { ok: true });
   }
   if (sub === 'command' && m === 'POST') return s.command(String((await readJson(req)).command || '')) ? send(res, { ok: true }) : send(res, { error: 'server is not running' }, 409);
+  if (sub === 'install' && m === 'POST') {
+    const list = (await readJson(req)).downloads; if (!Array.isArray(list)) throw httpErr(400, 'downloads must be a list');
+    for (const d of list.slice(0, 20)) {
+      let host; try { host = new URL(String(d.url)).host; } catch { throw httpErr(400, 'bad download url'); }
+      const t = s.safe(String(d.path || ''), false); if (!d.path || t.full === t.base) throw httpErr(400, 'bad download path');
+      fs.mkdirSync(path.dirname(t.full), { recursive: true }); s.say(`[wings] downloading from ${host} -> ${t.rel}`);
+      try { const n = await download(String(d.url), t.full); s.say(`[wings] downloaded ${t.rel} (${n} bytes)`); }
+      catch (e) { s.say('[wings] download failed: ' + e.message); throw e; }
+    }
+    return send(res, { ok: true });
+  }
   if (sub === 'files' && m === 'POST') return send(res, filesOp(s, await readJson(req)));
   if (sub === 'upload' && m === 'PUT') {
     const name = String(q.get('name') || '').replace(/[\\/]/g, ''); if (!name || name === '.' || name === '..') throw httpErr(400, 'bad file name');

@@ -12,6 +12,7 @@ if [ -f /etc/systemd/system/stratus-panel.service ] && yn "Remove the panel?" "y
   rm -rf /etc/stratus
   if yn "Also delete the panel database (users, servers, nodes, activity)?" "n"; then rm -rf "${DATA:-/var/lib/stratus}"; fi
   userdel stratus 2>/dev/null || true
+  echo "Note: MariaDB (if the installer set it up) was left installed with its data. Remove it yourself if you no longer need it."
   if [ -f /etc/caddy/stratus.caddy ]; then
     rm -f /etc/caddy/stratus.caddy; sed -i '\|^import /etc/caddy/stratus.caddy$|d' /etc/caddy/Caddyfile 2>/dev/null || true
     systemctl reload caddy 2>/dev/null || true; echo "Removed the panel's HTTPS site from Caddy (Caddy itself was left installed)."

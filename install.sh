@@ -42,6 +42,15 @@ pkg_install() {   # pkg_install <apt names> | <dnf names> | <pacman names>
   else die "Unsupported package manager. Install manually: $apt"; fi
 }
 
+install_mariadb() {   # install_mariadb server|client
+  if command -v apt-get >/dev/null; then
+    export DEBIAN_FRONTEND=noninteractive; apt-get update -y >/dev/null
+    if [ "$1" = server ]; then apt-get install -y mariadb-server mariadb-client; else apt-get install -y mariadb-client; fi
+  elif command -v dnf >/dev/null || command -v yum >/dev/null; then
+    local pm; pm="$(command -v dnf || command -v yum)"; if [ "$1" = server ]; then $pm install -y mariadb-server mariadb; else $pm install -y mariadb; fi
+  elif command -v pacman >/dev/null && [ "$1" = client ]; then pacman -Sy --noconfirm --needed mariadb-clients
+  else die "Cannot install MariaDB automatically on this system. Install a MySQL/MariaDB client yourself and add your database host in the panel's Settings."; fi
+}
 node_ok() { command -v node >/dev/null && node -e 'const[a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=5)?0:1)'; }
 install_node() {
   node_ok && return 0
@@ -169,6 +178,16 @@ if [ "$DO_PANEL" = 1 ]; then
     c_info "Plain HTTP: put an HTTPS reverse proxy in front before exposing the panel to the internet."
   fi
 fi
+DB_CHOICE=3
+if [ "$DO_PANEL" = 1 ]; then
+  echo; c_info "== Databases for game servers (optional) =="
+  echo "  Lets users create a MySQL/MariaDB database per server (for plugins, bots, websites)."
+  echo "  1) Install MariaDB on this machine and connect it to the panel"
+  echo "  2) Install only the MariaDB client (I will add my own database server in Settings)"
+  echo "  3) Skip (no per-server databases for now)"
+  ask DB_CHOICE "Choose 1, 2 or 3" "3"; [[ "$DB_CHOICE" =~ ^[123]$ ]] || die "Invalid choice."
+  if [ "$DB_CHOICE" = 1 ] && ! command -v apt-get >/dev/null && ! command -v dnf >/dev/null && ! command -v yum >/dev/null; then die "Automatic MariaDB server setup works on Debian/Ubuntu and Fedora/RHEL. Choose 2 or 3 here."; fi
+fi
 if [ "$DO_WINGS" = 1 ]; then
   echo; c_info "== Wings settings =="
   ask WINGS_DIR  "Install directory"      "/opt/wings";      check_path "Install directory" "$WINGS_DIR"
@@ -192,6 +211,7 @@ fi
 
 echo; c_info "Summary"
 [ "$DO_PANEL" = 1 ] && echo "  Panel: $PANEL_DIR (data $PANEL_DATA) admin=$ADMIN_USER  $([ -n "$DOMAIN" ] && echo "https://$DOMAIN via Caddy + Let's Encrypt$([ "$LE_STAGING" = 1 ] && echo ' (STAGING)')" || echo "http://$PANEL_HOST:$PANEL_PORT")"
+[ "$DO_PANEL" = 1 ] && echo "  Databases: $([ "$DB_CHOICE" = 1 ] && echo 'install MariaDB here' || { [ "$DB_CHOICE" = 2 ] && echo 'MariaDB client only' || echo 'skipped'; })"
 [ "$DO_WINGS" = 1 ] && echo "  Wings: $WINGS_DIR (files $WINGS_DATA) on $WINGS_HOST:$WINGS_PORT docker=$([ "$USE_DOCKER" = 1 ] && echo yes || echo no)"
 ask_yn "Continue?" "y" || die "Cancelled."
 
@@ -215,6 +235,19 @@ if [ "$DO_PANEL" = 1 ]; then
   printf '%s' "$ADMIN_PASS" | "${RUNP[@]}" --create-admin "$ADMIN_USER"          # password goes via stdin, never on a command line
   if [ -n "$NODE_URL" ] && [ "$DO_WINGS" = 0 ]; then "${RUNP[@]}" --add-node "Node 1" "$NODE_URL" "$NODE_TOKEN"; fi
   if [ -n "$NODE_URL" ] && [ "$DO_WINGS" = 1 ]; then "${RUNP[@]}" --add-node "Local node" "$NODE_URL" "$NODE_TOKEN"; fi
+  [ -n "$DOMAIN" ] && "${RUNP[@]}" --set-app-url "https://$DOMAIN"          # used in password-reset / invitation emails
+  if [ "$DB_CHOICE" != 3 ]; then
+    c_info "Setting up MariaDB..."
+    if [ "$DB_CHOICE" = 1 ]; then
+      install_mariadb server
+      systemctl enable --now mariadb 2>/dev/null || systemctl enable --now mysql 2>/dev/null || systemctl enable --now mysqld 2>/dev/null || die "Could not start the MariaDB service."
+      DBBIN="$(command -v mariadb || command -v mysql)"; DBPASS="$(rand_hex 16)"
+      "$DBBIN" -e "CREATE USER IF NOT EXISTS 'stratus_admin'@'127.0.0.1' IDENTIFIED BY '$DBPASS'; ALTER USER 'stratus_admin'@'127.0.0.1' IDENTIFIED BY '$DBPASS'; GRANT ALL PRIVILEGES ON *.* TO 'stratus_admin'@'127.0.0.1' WITH GRANT OPTION; FLUSH PRIVILEGES;" \
+        || die "Could not create the panel's database account (MariaDB root login failed). Add the database host manually in Settings."
+      printf '%s' "$DBPASS" | "${RUNP[@]}" --add-dbhost "Local MariaDB" 127.0.0.1 3306 stratus_admin; unset DBPASS
+      c_ok "MariaDB is installed and connected (it listens on this machine only)."
+    else install_mariadb client; fi
+  fi
   cat > /etc/systemd/system/stratus-panel.service <<UNIT
 [Unit]
 Description=Stratus Panel
@@ -343,6 +376,8 @@ if [ "$DO_PANEL" = 1 ]; then
   if [ -n "$DOMAIN" ]; then URL="https://$DOMAIN"; else H="$PANEL_HOST"; [ "$H" = "0.0.0.0" ] && H="$(hostname -I 2>/dev/null | awk '{print $1}')"; URL="http://${H:-localhost}:$PANEL_PORT"; fi
   echo "  Panel:   $URL   (login: $ADMIN_USER)"
   echo "  Logs:    journalctl -u stratus-panel -f"
+  [ -z "$DOMAIN" ] && echo "  Email:   open Settings in the panel to set the panel URL and SMTP server (needed for reset links and invitations)."
+  [ "$DB_CHOICE" = 2 ] && echo "  Databases: add your MySQL/MariaDB server in Settings -> Database hosts."
   echo "  Reset an admin password later:  echo 'NEWPASS' | sudo -u stratus env STRATUS_CONFIG=/etc/stratus/config.json node $PANEL_DIR/panel/server.js --reset-password NAME"
 fi
 if [ "$DO_WINGS" = 1 ]; then
