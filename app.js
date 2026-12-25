@@ -64,7 +64,8 @@ function resetView(token) {
 
 // ---------- servers list + creation ----------
 async function serversView() {
-  const list = h('div', { class: 'card' }, 'Loading...'); mount(shell('servers', h('h2', {}, 'Servers'), list));
+  const greet = h('p', { class: 'greet' }, `Welcome back, ${ME.username}. Here is what is running.`);
+  const list = h('div', { class: 'card' }, [0, 1, 2].map(() => h('div', { class: 'skel' }))); mount(shell('servers', h('h2', {}, 'Servers'), greet, list));
   const draw = async () => {
     const rows = await api('GET', '/servers');
     list.replaceChildren(...(rows.length ? rows.map((s) => h('div', { class: 'row' }, h('div', { class: 'grow' }, h('span', { class: 'dot ' + s.status }), h('b', {}, s.name),
@@ -336,6 +337,10 @@ async function accountView() {
 
 // ---------- router ----------
 async function route() {
+  const bar = document.getElementById('pbar'); bar.className = 'run';
+  try { await routeInner(); } finally { bar.className = 'done'; }
+}
+async function routeInner() {
   stop(); const p = location.hash.replace(/^#\/?/, '').split('/');
   if (p[0] === 'reset' && p[1]) return resetView(p[1]); if (p[0] === 'forgot') return forgotView();
   if (!ME) { try { const r = await api('GET', '/me'); ME = r.user; CSRF = r.csrf; MAIL = r.mail; } catch { return loginView(); } }
