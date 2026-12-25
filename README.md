@@ -4,8 +4,9 @@
 
 <img src="https://img.shields.io/badge/Node-22.5%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white" />
 <img src="https://img.shields.io/badge/SQLite-Built%20in-003B57?style=for-the-badge&logo=sqlite&logoColor=white" />
-<img src="https://img.shields.io/badge/Dependencies-0-2ECC71?style=for-the-badge" />
-<img src="https://img.shields.io/badge/Eggs-Nests-Ports-FF6B6B?style=for-the-badge" />
+<img src="https://img.shields.io/badge/Dependencies-Zero-2ECC71?style=for-the-badge" />
+<img src="https://img.shields.io/badge/Eggs%20%26%20Nests-FF6B6B?style=for-the-badge" />
+<img src="https://img.shields.io/badge/Ports-FF6B6B?style=for-the-badge" />
 <img src="https://img.shields.io/badge/MySQL-Per%20Server-4479A1?style=for-the-badge&logo=mysql&logoColor=white" />
 
 <br/>
@@ -15,14 +16,14 @@ No PHP · No Redis · No Composer · No build step
 
 <br/>
 
-[⚡ Install](#-install) &nbsp;·&nbsp; [✨ Features](#-features) &nbsp;·&nbsp; [🥚 Eggs](#-eggs--nests) &nbsp;·&nbsp; [🔌 Ports](#-port-allocations) &nbsp;·&nbsp; [🗄️ Databases](#-databases) &nbsp;·&nbsp; [🔑 API](#-api-keys)
+[⚡ Install](#-install) &nbsp;·&nbsp; [✨ Features](#-features) &nbsp;·&nbsp; [🥚 Eggs](#-eggs-and-nests) &nbsp;·&nbsp; [🔌 Ports](#-port-allocations) &nbsp;·&nbsp; [🗄️ Databases](#-databases) &nbsp;·&nbsp; [🔑 API](#-api-keys)
 
 </div>
 
 ---
 
 > [!TIP]
-> **TL;DR:** One Node process for the panel, one Wings daemon per machine, SQLite included. Eggs, ports, databases, API keys and email are built in.
+> **TL;DR:** One Node process for the panel, one Wings daemon per machine, SQLite included. Eggs, ports, databases, API keys, email, crash recovery, cloning, moving, notifications and permission groups are built in.
 
 ### 🏗️ How it fits together
 
@@ -57,18 +58,30 @@ No PHP · No Redis · No Composer · No build step
 | Start command + variables | Auto assign, extra ports | Rotate password anytime |
 | Docker image + downloads | `{{PORT}}` in commands | Per-server limit |
 
+| 🛡️ Recovery | 🧬 Clone and Move | 📊 History |
+| :--- | :--- | :--- |
+| Auto-restart on crash | Clone stopped server (admins) | CPU + memory 1h to 7 days |
+| Gives up after 5 in 1 hour | Move files to another node | Sampled every minute |
+| Email to owner on crash | Extra ports released on move |  |
+
 | 👥 People | 🔗 Sharing | 🔑 API + Email |
 | :--- | :--- | :--- |
 | Admin + user roles | 19 fine-grained permissions | `Bearer stk_...` keys |
-| Only your own servers | Presets: Full, Console, Read-only | Read-only + IP allow-list |
-| TOTP 2FA + scrypt | Tabs follow permissions | SMTP reset + invites |
+| Permission groups | Presets: Full, Console, Read-only | Read-only + IP allow-list |
+| TOTP 2FA + 8 recovery codes | Tabs follow permissions | SMTP reset + invites |
+
+| 🔔 Notifications | 🎨 Themes | 🔒 Security |
+| :--- | :--- | :--- |
+| In-panel Alerts + badge | System · Dark · Light | Scrypt · CSRF · Strict CSP |
+| Discord + Slack webhooks | 4 accent colours | Encrypted at rest |
+| Crashes, moves, schedules | EN · ES · DE navigation | Sign-in activity log |
 
 </div>
 
-| 🔒 Security | 🐳 Docker |
+| 🐳 Docker | ⏰ Schedules |
 | :--- | :--- |
-| Scrypt hashing · CSRF · Rate limiting · Strict CSP | Optional per-server containers |
-| Node tokens, DB + SMTP passwords encrypted at rest | Real memory limits when enabled |
+| Optional per-server containers | Every N minutes: power, command or backup |
+| Real memory limits when enabled |  |
 
 ---
 
@@ -110,7 +123,7 @@ When it finishes, it prints your panel URL. 🎉
 | 🧩 Services | `stratus-panel` · `wings` |
 
 > [!TIP]
-> **Upgrading:** `sudo bash install.sh --update` — DB upgrades itself on first start, users/servers/nodes kept, tokens encrypted, starter eggs added.
+> **Upgrading:** `sudo bash install.sh --update` - DB upgrades itself on first start, users/servers/nodes kept, tokens encrypted, shared users keep previous access, starter eggs added.
 
 <details>
 <summary><b>🔒 HTTPS with Let's Encrypt - click to expand</b></summary>
@@ -253,6 +266,45 @@ Reset token lives in `#fragment`, never hits logs or `Referer`.
 
 ---
 
+## 👤 Accounts, notifications and groups
+
+<details>
+<summary><b>🔑 Recovery codes + sign-in activity - click to expand</b></summary>
+
+<br/>
+
+**Recovery codes:** Turning on 2FA shows 8 codes once. Each signs you in one time if you lose your authenticator. Generate new ones on Account page (old set invalidated). Using a code sends you a notification.
+
+**Sign-in activity:** Account → *Recent sign-ins* shows last 30 sign-ins and failed attempts with IP and browser. Unexpected failures = someone guessing your password.
+
+</details>
+
+<details>
+<summary><b>🔔 Discord and Slack webhooks - click to expand</b></summary>
+
+<br/>
+
+Alerts page → *Send notifications*. Paste webhook (Discord: channel settings → Integrations → Webhooks; Slack: Incoming Webhook). Only `discord.com`/`discordapp.com` and `hooks.slack.com` accepted. Never pings everyone. Up to 5 per user.
+
+Crashes, finished moves and clones, failed schedules and recovery-code use all notify the right person, in-panel and on Discord/Slack if set up.
+
+</details>
+
+<details>
+<summary><b>👥 Permission groups + themes - click to expand</b></summary>
+
+<br/>
+
+**Permission groups:** Users → *Permission groups*. Members get group permissions everywhere, not just shared servers. Admins always have everything. Group members can never change an admin password/role or delete an admin, even with *Manage users*.
+
+Group permissions: create servers, manage nodes, manage eggs, manage users, change settings, see all activity, full control of every server.
+
+**Themes and language:** Account → *Appearance*. System/dark/light, 4 accent colours, English/Spanish/German for navigation and main headings. Stored in browser, per device.
+
+</details>
+
+---
+
 ## ⚙️ Configuration
 
 **Panel** `/etc/stratus/config.json`
@@ -314,6 +366,7 @@ sudo bash uninstall.sh
 - 🌐 **Wings = plain HTTP by default.** Private network or firewall to panel IP only.
 - 🔐 **Admins are trusted:** start command + egg downloads run on node.
 - 🔑 Passwords 8+ chars · Sessions 7 days · 10 failed logins / 5 min = blocked.
+- 📊 History has no player counts (needs game-specific query). Crash and history settings live in Settings tab, admins only.
 
 ---
 
@@ -361,7 +414,9 @@ STRATUS_CONFIG=panel.json node --no-warnings /path/to/panel/server.js
 > [!WARNING]
 > Try it on a spare server first. Use staging for HTTPS.
 
-**Not included vs Pterodactyl:** Multi-node over-allocation limits, per-server limits beyond memory, email verification, 2FA recovery codes, separate client/app API split (keys act as owner).
+**Limits:** History does not include player counts. Moving a server releases extra ports, primary port reassigned. Crash/history settings in Settings tab, admins only. Translations cover navigation and main headings only, rest is English.
+
+**Not included vs Pterodactyl:** Multi-node over-allocation limits, per-server limits beyond memory, email verification, separate client/app API split (keys act as owner).
 
 ---
 
