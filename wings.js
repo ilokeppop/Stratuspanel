@@ -265,6 +265,7 @@ async function createBackup(s, label) {
 async function restoreBackup(s, file) {
   if (s.running) throw httpErr(409, 'stop the server before restoring');
   if (!BK_RE.test(file) || !fs.existsSync(path.join(bdir(s), file))) throw httpErr(404, 'backup not found');
+  const problem = await checkArchive(path.join(bdir(s), file)); if (problem) throw httpErr(400, problem);
   for (const n of fs.readdirSync(s.data)) fs.rmSync(path.join(s.data, n), { recursive: true, force: true });
   const r = await run('tar', ['-xzf', path.join(bdir(s), file), '-C', s.data], { timeout: 3600000 });
   if (r.err) throw httpErr(500, 'restore failed: ' + r.stderr.slice(0, 200));
@@ -272,6 +273,13 @@ async function restoreBackup(s, file) {
 }
 
 // ---------------------------------------------------------------- server
+// Refuse archives containing symlinks or hard links (they could point outside the server folder).
+async function checkArchive(file) {
+  const r = await run('tar', ['-tvzf', file], { timeout: 3600000 });
+  if (r.err) return 'the archive is damaged or unreadable';
+  if (r.stdout.split('\n').some((l) => /^[lh]/.test(l))) return 'the archive contains links, which are not allowed';
+  return null;
+}
 const send = (res, obj, code = 200) => { const d = JSON.stringify(obj); res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(d) }); res.end(d); };
 const readJson = (req, limit = 2 * 1048576) => new Promise((resolve, reject) => {
   let n = 0; const chunks = [];
@@ -320,6 +328,20 @@ async function handle(req, res) {
       try { const n = await download(String(d.url), t.full); s.say(`[wings] downloaded ${t.rel} (${n} bytes)`); }
       catch (e) { s.say('[wings] download failed: ' + e.message); throw e; }
     }
+    return send(res, { ok: true });
+  }
+  if (sub === 'extract' && m === 'POST') {          // used by clone and node-to-node move
+    if (s.running) throw httpErr(409, 'stop the server first');
+    const name = (await readJson(req)).file;
+    if (name !== '.stratus-import.tar.gz') throw httpErr(400, 'bad file');
+    const src = path.join(s.data, name);
+    if (!fs.existsSync(src)) throw httpErr(404, 'import file not found');
+    const problem = await checkArchive(src);
+    if (problem) { fs.rmSync(src, { force: true }); throw httpErr(400, problem); }
+    for (const n of fs.readdirSync(s.data)) if (n !== name) fs.rmSync(path.join(s.data, n), { recursive: true, force: true });
+    const r = await run('tar', ['-xzf', src, '-C', s.data], { timeout: 3600000 });
+    fs.rmSync(src, { force: true });
+    if (r.err) throw httpErr(500, 'extract failed: ' + r.stderr.slice(0, 200));
     return send(res, { ok: true });
   }
   if (sub === 'files' && m === 'POST') return send(res, filesOp(s, await readJson(req)));

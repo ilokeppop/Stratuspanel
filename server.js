@@ -47,6 +47,16 @@ const addCol = (t, c, def) => { if (!colsOf(t).includes(c)) db.exec(`ALTER TABLE
 addCol('users', 'email', "TEXT NOT NULL DEFAULT ''");
 addCol('servers', 'egg_id', 'INTEGER'); addCol('servers', 'env', "TEXT NOT NULL DEFAULT '{}'"); addCol('servers', 'alloc_id', 'INTEGER'); addCol('servers', 'db_limit', 'INTEGER NOT NULL DEFAULT 2');
 addCol('subusers', 'permissions', "TEXT NOT NULL DEFAULT ''");
+addCol('servers', 'auto_restart', 'INTEGER NOT NULL DEFAULT 0'); addCol('servers', 'expected', "TEXT NOT NULL DEFAULT 'offline'"); addCol('servers', 'restarts', 'INTEGER NOT NULL DEFAULT 0');
+db.exec('CREATE TABLE IF NOT EXISTS samples(server_id TEXT NOT NULL, ts INTEGER NOT NULL, cpu INTEGER NOT NULL, mem INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS samples_s ON samples(server_id, ts);');
+db.exec(`
+CREATE TABLE IF NOT EXISTS recovery_codes(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS login_log(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, ts INTEGER NOT NULL, ip TEXT NOT NULL, agent TEXT NOT NULL, ok INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, ts INTEGER NOT NULL, text TEXT NOT NULL, read INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS webhooks(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, url TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS user_groups(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, perms TEXT NOT NULL DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS user_group_members(group_id INTEGER NOT NULL REFERENCES user_groups(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY(group_id,user_id));
+`);
 for (const n of db.prepare("SELECT id, token FROM nodes WHERE token NOT LIKE 'enc1:%'").all()) db.prepare('UPDATE nodes SET token=? WHERE id=?').run(enc(n.token), n.id);
 const stmts = new Map();
 const Q = (sql) => { let s = stmts.get(sql); if (!s) { s = db.prepare(sql); stmts.set(sql, s); } return s; };
@@ -198,7 +208,7 @@ const cleanPerms = (v) => { if (!Array.isArray(v)) throw bad('permissions must b
 function serverFor(ctx, id, perm) {
   const s = one('SELECT s.*, n.name AS node_name, u.username AS owner FROM servers s JOIN nodes n ON n.id=s.node_id JOIN users u ON u.id=s.owner_id WHERE s.id=?', id);
   if (!s) throw new HttpError(404, 'server not found');
-  const u = ctx.user, full = u.role === 'admin' || s.owner_id === u.id; let perms = ['*'];
+  const u = ctx.user, full = hasGlobal(u, 'servers.all') || s.owner_id === u.id; let perms = ['*'];
   if (!full) { const sub = one('SELECT permissions FROM subusers WHERE server_id=? AND user_id=?', id, u.id); if (!sub) throw new HttpError(404, 'server not found'); perms = sub.permissions ? jparse(sub.permissions, []) : LEGACY_SUB; }
   if (perm === 'owner' && !full) throw new HttpError(403, 'only the owner or an admin can do this');
   if (perm && perm !== 'owner' && !full && !perms.includes(perm)) throw new HttpError(403, 'you do not have permission for this (' + perm + ')');
@@ -291,10 +301,10 @@ route('POST', '/api/login', async (c) => {
   throttle('login:' + c.ip); const b = await c.body();
   const u = one('SELECT * FROM users WHERE username=?', optStr(b.username, 64));
   const ok = u ? await checkPw(String(b.password || ''), u.pass) : (await checkPw(String(b.password || ''), await DUMMY), false);
-  if (!ok) throw new HttpError(401, 'wrong username or password');
-  if (u.totp_on) { if (!b.code) return c.json({ need_code: true }, 401); if (!totpOk(u.totp, b.code)) throw new HttpError(401, 'wrong 2FA code'); }
-  attempts.delete('login:' + c.ip); const { token, csrf } = newSession(u.id); record(u.id, null, 'logged in');
-  c.setCookie(token); c.json({ user: { id: u.id, username: u.username, email: u.email, role: u.role, totp_on: u.totp_on }, csrf });
+  if (!ok) { if (u) logLogin(u.id, c, false); throw new HttpError(401, 'wrong username or password'); }
+  if (u.totp_on) { if (!b.code) return c.json({ need_code: true }, 401); if (!(totpOk(u.totp, b.code) || useRecovery(u.id, b.code))) { logLogin(u.id, c, false); throw new HttpError(401, 'wrong 2FA code or recovery code'); } }
+  attempts.delete('login:' + c.ip); const { token, csrf } = newSession(u.id); record(u.id, null, 'logged in'); logLogin(u.id, c, true);
+  c.setCookie(token); c.json({ user: { id: u.id, username: u.username, email: u.email, role: u.role, totp_on: u.totp_on, perms: globalPermsOf(u) }, csrf });
 }, { public: true });
 route('POST', '/api/forgot', async (c) => {
   throttle('forgot:' + c.ip, 5, 3600000); const login = optStr((await c.body()).login, 254);
@@ -309,7 +319,7 @@ route('POST', '/api/reset', async (c) => {
   exec('UPDATE users SET pass=? WHERE id=?', await hashPw(checkPass(b.password)), t.user_id); exec('DELETE FROM reset_tokens WHERE user_id=?', t.user_id); dropUserSessions(t.user_id); record(t.user_id, null, 'set a new password via email link'); c.json({ ok: true });
 }, { public: true });
 route('POST', '/api/logout', (c) => { destroySession(c.session.key); c.clearCookie(); c.json({ ok: true }); }, { sessionOnly: true });
-route('GET', '/api/me', (c) => c.json({ user: c.user, csrf: c.session ? c.session.csrf : undefined, mail: mailReady() }));
+route('GET', '/api/me', (c) => c.json({ user: { ...c.user, perms: globalPermsOf(c.user) }, csrf: c.session ? c.session.csrf : undefined, mail: mailReady() }));
 route('GET', '/api/permissions', (c) => c.json(PERMS));
 route('POST', '/api/account/password', async (c) => {
   const b = await c.body(); const u = one('SELECT * FROM users WHERE id=?', c.user.id);
@@ -328,11 +338,11 @@ route('POST', '/api/account/2fa/setup', (c) => {
 }, { sessionOnly: true });
 route('POST', '/api/account/2fa/enable', async (c) => {
   const u = one('SELECT totp FROM users WHERE id=?', c.user.id); if (!u.totp || !totpOk(u.totp, (await c.body()).code)) throw bad('that code is not valid');
-  exec('UPDATE users SET totp_on=1 WHERE id=?', c.user.id); refreshUser(c.user.id); record(c.user.id, null, 'enabled 2FA'); c.json({ ok: true });
+  exec('UPDATE users SET totp_on=1 WHERE id=?', c.user.id); refreshUser(c.user.id); record(c.user.id, null, 'enabled 2FA'); c.json({ ok: true, recovery_codes: makeRecoveryCodes(c.user.id) });
 }, { sessionOnly: true });
 route('POST', '/api/account/2fa/disable', async (c) => {
   const u = one('SELECT * FROM users WHERE id=?', c.user.id); if (!(await checkPw(String((await c.body()).password || ''), u.pass))) throw new HttpError(403, 'password is wrong');
-  exec('UPDATE users SET totp=NULL, totp_on=0 WHERE id=?', u.id); refreshUser(u.id); record(u.id, null, 'disabled 2FA'); c.json({ ok: true });
+  exec('UPDATE users SET totp=NULL, totp_on=0 WHERE id=?', u.id); exec('DELETE FROM recovery_codes WHERE user_id=?', u.id); refreshUser(u.id); record(u.id, null, 'disabled 2FA'); c.json({ ok: true });
 }, { sessionOnly: true });
 
 // --- API keys (each key acts as its owner; 'read' keys can only GET)
@@ -346,9 +356,10 @@ route('POST', '/api/keys', async (c) => {
 route('DELETE', '/api/keys/:id', (c) => { const k = one('SELECT hash FROM api_keys WHERE id=? AND user_id=?', +c.params.id, c.user.id); if (!k) throw new HttpError(404, 'no such key'); keyCache.delete(k.hash); exec('DELETE FROM api_keys WHERE id=?', +c.params.id); c.json({ ok: true }); }, { sessionOnly: true });
 
 // --- users (admin)
-route('GET', '/api/users', (c) => { needAdmin(c); c.json(all('SELECT id,username,email,role,totp_on,created FROM users ORDER BY id')); });
+route('GET', '/api/users', (c) => { needPerm(c, 'users.manage'); c.json(all('SELECT id,username,email,role,totp_on,created FROM users ORDER BY id')); });
 route('POST', '/api/users', async (c) => {
-  needAdmin(c); const b = await c.body(); const name = checkUser(str(b.username, 32, 'username')), email = checkEmail(b.email);
+  needPerm(c, 'users.manage'); const b = await c.body(); const name = checkUser(str(b.username, 32, 'username')), email = checkEmail(b.email);
+  if (b.role === 'admin' && c.user.role !== 'admin') throw new HttpError(403, 'only admins can make admins');
   if (one('SELECT 1 AS x FROM users WHERE username=?', name)) throw new HttpError(409, 'username taken');
   if (b.invite && (!email || !mailReady())) throw bad('to send an invite you need an email address and working email settings (Settings page)');
   const r = exec('INSERT INTO users(username,pass,email,role,created) VALUES(?,?,?,?,?)', name, await hashPw(b.invite && !b.password ? rnd(24) : checkPass(b.password)), email, b.role === 'admin' ? 'admin' : 'user', Date.now());
@@ -357,7 +368,9 @@ route('POST', '/api/users', async (c) => {
   c.json({ id, invite_sent }, 201);
 });
 route('PATCH', '/api/users/:id', async (c) => {
-  needAdmin(c); const id = +c.params.id, b = await c.body(); const u = one('SELECT * FROM users WHERE id=?', id); if (!u) throw new HttpError(404, 'no such user');
+  needPerm(c, 'users.manage'); const id = +c.params.id, b = await c.body(); const u = one('SELECT * FROM users WHERE id=?', id); if (!u) throw new HttpError(404, 'no such user');
+  if ((b.role || b.password || b.email !== undefined) && u.role === 'admin' && c.user.role !== 'admin') throw new HttpError(403, 'only admins can change an admin account');
+  if (b.role === 'admin' && c.user.role !== 'admin') throw new HttpError(403, 'only admins can make admins');
   if (b.role && id === c.user.id && b.role !== 'admin') throw bad('you cannot demote yourself');
   if (b.role) exec('UPDATE users SET role=? WHERE id=?', b.role === 'admin' ? 'admin' : 'user', id);
   if (b.email !== undefined) exec('UPDATE users SET email=? WHERE id=?', checkEmail(b.email), id);
@@ -366,65 +379,65 @@ route('PATCH', '/api/users/:id', async (c) => {
   refreshUser(id); record(c.user.id, null, `updated user ${u.username}`); c.json({ ok: true });
 });
 route('DELETE', '/api/users/:id', (c) => {
-  needAdmin(c); const id = +c.params.id; if (id === c.user.id) throw bad('you cannot delete yourself');
-  const u = one('SELECT username FROM users WHERE id=?', id); if (!u) throw new HttpError(404, 'no such user');
+  needPerm(c, 'users.manage'); const id = +c.params.id; if (id === c.user.id) throw bad('you cannot delete yourself');
+  const u = one('SELECT username, role FROM users WHERE id=?', id); if (!u) throw new HttpError(404, 'no such user'); if (u.role === 'admin' && c.user.role !== 'admin') throw new HttpError(403, 'only admins can delete admins');
   if (one('SELECT 1 AS x FROM servers WHERE owner_id=?', id)) throw new HttpError(409, 'this user still owns servers');
   dropUserSessions(id); exec('DELETE FROM users WHERE id=?', id); record(c.user.id, null, `deleted user ${u.username}`); c.json({ ok: true });
 });
 
 // --- nodes + allocations (admin)
 route('GET', '/api/nodes', async (c) => {
-  needAdmin(c);
+  needPerm(c, 'nodes.manage');
   c.json(await Promise.all(listNodes().map(async (n) => {
     let h = null; try { h = await wings(n, 'GET', '/health', undefined, { timeout: 3000 }); } catch {}
     return { id: n.id, name: n.name, url: n.url, online: !!h, health: h, servers: one('SELECT COUNT(*) AS c FROM servers WHERE node_id=?', n.id).c, allocations: one('SELECT COUNT(*) AS c FROM allocations WHERE node_id=?', n.id).c, free_allocations: one('SELECT COUNT(*) AS c FROM allocations WHERE node_id=? AND server_id IS NULL', n.id).c };
   })));
 });
 route('POST', '/api/nodes', async (c) => {
-  needAdmin(c); const b = await c.body(); const url = str(b.url, 200, 'url');
+  needPerm(c, 'nodes.manage'); const b = await c.body(); const url = str(b.url, 200, 'url');
   if (!/^https?:\/\/[^\s/]+(:\d+)?\/?$/.test(url)) throw bad('url must look like http://host:port');
   const r = exec('INSERT INTO nodes(name,url,token) VALUES(?,?,?)', str(b.name, 60, 'name'), url.replace(/\/$/, ''), enc(str(b.token, 200, 'token')));
   record(c.user.id, null, `added node ${b.name}`); c.json({ id: Number(r.lastInsertRowid) }, 201);
 });
 route('DELETE', '/api/nodes/:id', (c) => {
-  needAdmin(c); const id = +c.params.id; if (one('SELECT 1 AS x FROM servers WHERE node_id=?', id)) throw new HttpError(409, 'this node still has servers');
+  needPerm(c, 'nodes.manage'); const id = +c.params.id; if (one('SELECT 1 AS x FROM servers WHERE node_id=?', id)) throw new HttpError(409, 'this node still has servers');
   exec('DELETE FROM nodes WHERE id=?', id); record(c.user.id, null, `removed node ${id}`); c.json({ ok: true });
 });
-route('GET', '/api/nodes/:id/allocations', (c) => { needAdmin(c); c.json(all('SELECT a.id,a.ip,a.port,a.server_id,s.name AS server FROM allocations a LEFT JOIN servers s ON s.id=a.server_id WHERE a.node_id=? ORDER BY a.port, a.ip', +c.params.id)); });
+route('GET', '/api/nodes/:id/allocations', (c) => { needPerm(c, 'nodes.manage'); c.json(all('SELECT a.id,a.ip,a.port,a.server_id,s.name AS server FROM allocations a LEFT JOIN servers s ON s.id=a.server_id WHERE a.node_id=? ORDER BY a.port, a.ip', +c.params.id)); });
 route('POST', '/api/nodes/:id/allocations', async (c) => {
-  needAdmin(c); const nid = +c.params.id; if (!one('SELECT 1 AS x FROM nodes WHERE id=?', nid)) throw new HttpError(404, 'no such node'); const b = await c.body(); const ip = checkIp(b.ip), ports = parsePorts(b.ports);
+  needPerm(c, 'nodes.manage'); const nid = +c.params.id; if (!one('SELECT 1 AS x FROM nodes WHERE id=?', nid)) throw new HttpError(404, 'no such node'); const b = await c.body(); const ip = checkIp(b.ip), ports = parsePorts(b.ports);
   const added = tx(() => { let n = 0; for (const p of ports) n += exec('INSERT OR IGNORE INTO allocations(node_id,ip,port) VALUES(?,?,?)', nid, ip, p).changes; return n; });
   record(c.user.id, null, `added ${added} allocations on node ${nid}`); c.json({ added, skipped: ports.length - added }, 201);
 });
 route('DELETE', '/api/nodes/:id/allocations/:aid', (c) => {
-  needAdmin(c); const a = one('SELECT * FROM allocations WHERE id=? AND node_id=?', +c.params.aid, +c.params.id); if (!a) throw new HttpError(404, 'no such allocation'); if (a.server_id) throw new HttpError(409, 'this allocation is in use by a server');
+  needPerm(c, 'nodes.manage'); const a = one('SELECT * FROM allocations WHERE id=? AND node_id=?', +c.params.aid, +c.params.id); if (!a) throw new HttpError(404, 'no such allocation'); if (a.server_id) throw new HttpError(409, 'this allocation is in use by a server');
   exec('DELETE FROM allocations WHERE id=?', a.id); c.json({ ok: true });
 });
 
 // --- nests & eggs (admin)
-route('GET', '/api/nests', (c) => { needAdmin(c); c.json(all('SELECT * FROM nests ORDER BY name').map((n) => ({ ...n, eggs: all('SELECT id,name,description FROM eggs WHERE nest_id=? ORDER BY name', n.id) }))); });
-route('POST', '/api/nests', async (c) => { needAdmin(c); const b = await c.body(); try { const r = exec('INSERT INTO nests(name,description) VALUES(?,?)', str(b.name, 60, 'name'), optStr(b.description, 300)); c.json({ id: Number(r.lastInsertRowid) }, 201); } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(409, 'a nest with that name exists'); } });
-route('DELETE', '/api/nests/:id', (c) => { needAdmin(c); if (one('SELECT 1 AS x FROM eggs WHERE nest_id=?', +c.params.id)) throw new HttpError(409, 'delete the eggs in this nest first'); exec('DELETE FROM nests WHERE id=?', +c.params.id); c.json({ ok: true }); });
-route('GET', '/api/eggs', (c) => { needAdmin(c); c.json(all('SELECT e.*, n.name AS nest FROM eggs e JOIN nests n ON n.id=e.nest_id ORDER BY n.name, e.name').map(eggOut)); });
-route('GET', '/api/eggs/:id', (c) => { needAdmin(c); const e = one('SELECT * FROM eggs WHERE id=?', +c.params.id); if (!e) throw new HttpError(404, 'no such egg'); c.json(eggOut(e)); });
+route('GET', '/api/nests', (c) => { needPerm(c, 'eggs.manage'); c.json(all('SELECT * FROM nests ORDER BY name').map((n) => ({ ...n, eggs: all('SELECT id,name,description FROM eggs WHERE nest_id=? ORDER BY name', n.id) }))); });
+route('POST', '/api/nests', async (c) => { needPerm(c, 'eggs.manage'); const b = await c.body(); try { const r = exec('INSERT INTO nests(name,description) VALUES(?,?)', str(b.name, 60, 'name'), optStr(b.description, 300)); c.json({ id: Number(r.lastInsertRowid) }, 201); } catch (e) { if (e instanceof HttpError) throw e; throw new HttpError(409, 'a nest with that name exists'); } });
+route('DELETE', '/api/nests/:id', (c) => { needPerm(c, 'eggs.manage'); if (one('SELECT 1 AS x FROM eggs WHERE nest_id=?', +c.params.id)) throw new HttpError(409, 'delete the eggs in this nest first'); exec('DELETE FROM nests WHERE id=?', +c.params.id); c.json({ ok: true }); });
+route('GET', '/api/eggs', (c) => { needPerm(c, 'eggs.manage'); c.json(all('SELECT e.*, n.name AS nest FROM eggs e JOIN nests n ON n.id=e.nest_id ORDER BY n.name, e.name').map(eggOut)); });
+route('GET', '/api/eggs/:id', (c) => { needPerm(c, 'eggs.manage'); const e = one('SELECT * FROM eggs WHERE id=?', +c.params.id); if (!e) throw new HttpError(404, 'no such egg'); c.json(eggOut(e)); });
 route('GET', '/api/eggs/:id/export', (c) => {
-  needAdmin(c); const e = eggOut(one('SELECT * FROM eggs WHERE id=?', +c.params.id)); if (!e) throw new HttpError(404, 'no such egg');
+  needPerm(c, 'eggs.manage'); const e = eggOut(one('SELECT * FROM eggs WHERE id=?', +c.params.id)); if (!e) throw new HttpError(404, 'no such egg');
   c.json({ stratus_egg: 1, name: e.name, description: e.description, cmd: e.cmd, image: e.image, stop_cmd: e.stop_cmd, memory: e.memory, variables: e.variables, downloads: e.downloads });
 });
 route('POST', '/api/eggs', async (c) => {
-  needAdmin(c); const b = await c.body(), e = cleanEgg(b); if (!one('SELECT 1 AS x FROM nests WHERE id=?', +b.nest_id)) throw bad('pick a nest');
+  needPerm(c, 'eggs.manage'); const b = await c.body(), e = cleanEgg(b); if (!one('SELECT 1 AS x FROM nests WHERE id=?', +b.nest_id)) throw bad('pick a nest');
   const r = exec('INSERT INTO eggs(nest_id,name,description,cmd,image,stop_cmd,memory,variables,downloads) VALUES(?,?,?,?,?,?,?,?,?)', +b.nest_id, e.name, e.description, e.cmd, e.image, e.stop_cmd, e.memory, JSON.stringify(e.variables), JSON.stringify(e.downloads));
   record(c.user.id, null, `created egg ${e.name}`); c.json({ id: Number(r.lastInsertRowid) }, 201);
 });
 route('PUT', '/api/eggs/:id', async (c) => {
-  needAdmin(c); const b = await c.body(), e = cleanEgg(b), id = +c.params.id; if (!one('SELECT 1 AS x FROM eggs WHERE id=?', id)) throw new HttpError(404, 'no such egg');
+  needPerm(c, 'eggs.manage'); const b = await c.body(), e = cleanEgg(b), id = +c.params.id; if (!one('SELECT 1 AS x FROM eggs WHERE id=?', id)) throw new HttpError(404, 'no such egg');
   const nest = b.nest_id ? +b.nest_id : one('SELECT nest_id FROM eggs WHERE id=?', id).nest_id; if (!one('SELECT 1 AS x FROM nests WHERE id=?', nest)) throw bad('pick a nest');
   exec('UPDATE eggs SET nest_id=?,name=?,description=?,cmd=?,image=?,stop_cmd=?,memory=?,variables=?,downloads=? WHERE id=?', nest, e.name, e.description, e.cmd, e.image, e.stop_cmd, e.memory, JSON.stringify(e.variables), JSON.stringify(e.downloads), id);
   record(c.user.id, null, `updated egg ${e.name}`); c.json({ ok: true });
 });
-route('DELETE', '/api/eggs/:id', (c) => { needAdmin(c); exec('UPDATE servers SET egg_id=NULL WHERE egg_id=?', +c.params.id); exec('DELETE FROM eggs WHERE id=?', +c.params.id); c.json({ ok: true }); });
+route('DELETE', '/api/eggs/:id', (c) => { needPerm(c, 'eggs.manage'); exec('UPDATE servers SET egg_id=NULL WHERE egg_id=?', +c.params.id); exec('DELETE FROM eggs WHERE id=?', +c.params.id); c.json({ ok: true }); });
 route('POST', '/api/eggs/import', async (c) => {
-  needAdmin(c); const b = await c.body(); const src = b.egg; if (!src || typeof src !== 'object') throw bad('paste an egg JSON'); const e = cleanEgg(src);
+  needPerm(c, 'eggs.manage'); const b = await c.body(); const src = b.egg; if (!src || typeof src !== 'object') throw bad('paste an egg JSON'); const e = cleanEgg(src);
   if (!one('SELECT 1 AS x FROM nests WHERE id=?', +b.nest_id)) throw bad('pick a nest');
   const r = exec('INSERT INTO eggs(nest_id,name,description,cmd,image,stop_cmd,memory,variables,downloads) VALUES(?,?,?,?,?,?,?,?,?)', +b.nest_id, e.name, e.description, e.cmd, e.image, e.stop_cmd, e.memory, JSON.stringify(e.variables), JSON.stringify(e.downloads));
   record(c.user.id, null, `imported egg ${e.name}`); c.json({ id: Number(r.lastInsertRowid) }, 201);
@@ -433,7 +446,7 @@ route('POST', '/api/eggs/import', async (c) => {
 // --- servers
 route('GET', '/api/servers', async (c) => {
   const sel = 'SELECT s.id,s.name,s.memory,s.node_id,u.username AS owner,(SELECT ip||\':\'||port FROM allocations a WHERE a.id=s.alloc_id) AS addr,(SELECT name FROM eggs e WHERE e.id=s.egg_id) AS egg FROM servers s JOIN users u ON u.id=s.owner_id';
-  const rows = c.user.role === 'admin' ? all(sel + ' ORDER BY s.name') : all(sel + ' WHERE s.owner_id=? OR EXISTS(SELECT 1 FROM subusers x WHERE x.server_id=s.id AND x.user_id=?) ORDER BY s.name', c.user.id, c.user.id);
+  const rows = hasGlobal(c.user, 'servers.all') ? all(sel + ' ORDER BY s.name') : all(sel + ' WHERE s.owner_id=? OR EXISTS(SELECT 1 FROM subusers x WHERE x.server_id=s.id AND x.user_id=?) ORDER BY s.name', c.user.id, c.user.id);
   const nodes = new Map(listNodes().map((n) => [n.id, n])); const st = new Map();
   await Promise.all([...new Set(rows.map((r) => r.node_id))].map(async (nid) => st.set(nid, await nodeStatuses(nodes.get(nid)))));
   c.json(rows.map((r) => { const m = st.get(r.node_id); const s = m && m[r.id];
@@ -450,7 +463,7 @@ async function runInstall(s, egg) {
   await wings(s.node || getNode(s.node_id), 'POST', `/servers/${s.id}/install`, { downloads }, { timeout: 1800000 }); return true;
 }
 route('POST', '/api/servers', async (c) => {
-  needAdmin(c); const b = await c.body();
+  needPerm(c, 'servers.create'); const b = await c.body();
   const owner = one('SELECT id FROM users WHERE username=?', str(b.owner, 32, 'owner')); if (!owner) throw bad('owner does not exist');
   const node = getNode(+b.node_id); if (!node) throw bad('pick a node');
   const egg = b.egg_id ? one('SELECT * FROM eggs WHERE id=?', +b.egg_id) : null; if (b.egg_id && !egg) throw bad('no such egg');
@@ -473,10 +486,10 @@ route('GET', '/api/servers/:id', async (c) => {
   try { live = await wings(s.node, 'GET', '/servers/' + s.id, undefined, { timeout: 4000 }); delete live.lines; } catch {}
   const addr = one('SELECT ip,port FROM allocations WHERE id=?', s.alloc_id);
   c.json({ id: s.id, name: s.name, owner: s.owner, node: s.node.name, memory: s.memory, egg: (one('SELECT name FROM eggs WHERE id=?', s.egg_id) || {}).name || null, addr: addr ? `${addr.ip}:${addr.port}` : null,
-    cmd: s.is_owner ? s.cmd : undefined, image: s.image, stop_cmd: s.stop_cmd, db_limit: s.db_limit, can_manage: s.is_owner, permissions: s.permissions, ...live });
+    cmd: s.is_owner ? s.cmd : undefined, image: s.image, stop_cmd: s.stop_cmd, db_limit: s.db_limit, auto_restart: !!s.auto_restart, restarts: s.restarts, can_manage: s.is_owner, permissions: s.permissions, ...live });
 });
 route('PATCH', '/api/servers/:id', async (c) => {
-  needAdmin(c); const s = serverFor(c, c.params.id, 'owner'), b = await c.body();
+  needPerm(c, 'servers.all'); const s = serverFor(c, c.params.id, 'owner'), b = await c.body();
   const n = { name: b.name ? str(b.name, 60) : s.name, memory: b.memory ? Math.min(Math.max(parseInt(b.memory) || s.memory, 64), 1048576) : s.memory, cmd: b.cmd ? str(b.cmd, 500) : s.cmd,
     image: b.image !== undefined ? optStr(b.image, 200) : s.image, stop_cmd: b.stop_cmd !== undefined ? optStr(b.stop_cmd, 100) : s.stop_cmd, owner_id: s.owner_id, db_limit: b.db_limit !== undefined ? Math.min(Math.max(parseInt(b.db_limit) || 0, 0), 50) : s.db_limit };
   if (b.owner) { const o = one('SELECT id FROM users WHERE username=?', String(b.owner)); if (!o) throw bad('owner does not exist'); n.owner_id = o.id; }
@@ -485,7 +498,7 @@ route('PATCH', '/api/servers/:id', async (c) => {
   await pushConfig({ ...rawServer(s.id), node: s.node }); record(c.user.id, s.id, 'changed server settings'); c.json({ ok: true });
 });
 route('DELETE', '/api/servers/:id', async (c) => {
-  needAdmin(c); const s = serverFor(c, c.params.id, 'owner');
+  needPerm(c, 'servers.all'); const s = serverFor(c, c.params.id, 'owner');
   for (const d of all('SELECT d.*, h.host, h.port, h.admin_user, h.admin_pass FROM server_dbs d JOIN dbhosts h ON h.id=d.host_id WHERE d.server_id=?', s.id)) { try { await sqlRun(d, dbDropSql(d.db_name, d.db_user)); } catch (e) { if (c.q.get('force') !== '1') throw new HttpError(502, `could not drop database ${d.db_name}: ${e.message} (use force to ignore)`); } }
   try { await wings(s.node, 'DELETE', '/servers/' + s.id + (c.q.get('purge') === '1' ? '?purge=1' : ''), undefined, { timeout: 40000 }); }
   catch (e) { if (c.q.get('force') !== '1' && e.code !== 404) throw e; }
@@ -500,7 +513,7 @@ route('POST', '/api/servers/:id/power', async (c) => {
   const a = (await c.body()).action; if (!['start', 'stop', 'restart', 'kill'].includes(a)) throw bad('bad action');
   const s = serverFor(c, c.params.id, 'power.' + a);
   if (a === 'start' || a === 'restart') await pushConfig(s);                       // always start with the current config
-  await wings(s.node, 'POST', `/servers/${s.id}/power`, { action: a }, { timeout: 60000 }); nodeCache.delete(s.node.id);
+  await wings(s.node, 'POST', `/servers/${s.id}/power`, { action: a }, { timeout: 60000 }); nodeCache.delete(s.node.id); await setExpected(s, a);
   record(c.user.id, s.id, `power: ${a}`); c.json({ ok: true });
 });
 route('POST', '/api/servers/:id/command', async (c) => {
@@ -572,14 +585,14 @@ route('DELETE', '/api/servers/:id/backups', async (c) => { const s = serverFor(c
 route('GET', '/api/servers/:id/backups/download', (c) => pipeDownload(c, serverFor(c, c.params.id, 'backups.read'), `/servers/${c.params.id}/backups/download?file=` + encodeURIComponent(c.q.get('file') || '')));
 
 // --- databases (per server, on admin-defined MySQL/MariaDB hosts)
-route('GET', '/api/dbhosts', (c) => { needAdmin(c); c.json(all('SELECT id,name,host,port,public_host,admin_user FROM dbhosts ORDER BY id').map((h) => ({ ...h, databases: one('SELECT COUNT(*) AS n FROM server_dbs WHERE host_id=?', h.id).n }))); });
+route('GET', '/api/dbhosts', (c) => { needPerm(c, 'settings.manage'); c.json(all('SELECT id,name,host,port,public_host,admin_user FROM dbhosts ORDER BY id').map((h) => ({ ...h, databases: one('SELECT COUNT(*) AS n FROM server_dbs WHERE host_id=?', h.id).n }))); });
 route('POST', '/api/dbhosts', async (c) => {
-  needAdmin(c); const b = await c.body(); const h = { host: str(b.host, 200, 'host'), port: parseInt(b.port) || 3306, admin_user: str(b.admin_user, 80, 'admin user'), admin_pass: enc(String(b.admin_pass || '')) };
+  needPerm(c, 'settings.manage'); const b = await c.body(); const h = { host: str(b.host, 200, 'host'), port: parseInt(b.port) || 3306, admin_user: str(b.admin_user, 80, 'admin user'), admin_pass: enc(String(b.admin_pass || '')) };
   if (!/^[A-Za-z0-9.:_-]+$/.test(h.host)) throw bad('bad host name'); await sqlRun(h, 'SELECT 1');          // prove the credentials work before saving
   const r = exec('INSERT INTO dbhosts(name,host,port,public_host,admin_user,admin_pass) VALUES(?,?,?,?,?,?)', str(b.name, 60, 'name'), h.host, h.port, optStr(b.public_host, 200), h.admin_user, h.admin_pass);
   record(c.user.id, null, `added database host ${b.name}`); c.json({ id: Number(r.lastInsertRowid) }, 201);
 });
-route('DELETE', '/api/dbhosts/:id', (c) => { needAdmin(c); if (one('SELECT 1 AS x FROM server_dbs WHERE host_id=?', +c.params.id)) throw new HttpError(409, 'databases still exist on this host'); exec('DELETE FROM dbhosts WHERE id=?', +c.params.id); c.json({ ok: true }); });
+route('DELETE', '/api/dbhosts/:id', (c) => { needPerm(c, 'settings.manage'); if (one('SELECT 1 AS x FROM server_dbs WHERE host_id=?', +c.params.id)) throw new HttpError(409, 'databases still exist on this host'); exec('DELETE FROM dbhosts WHERE id=?', +c.params.id); c.json({ ok: true }); });
 const dbRow = (sid, id) => { const d = one('SELECT d.*, h.host, h.port, h.public_host, h.admin_user, h.admin_pass FROM server_dbs d JOIN dbhosts h ON h.id=d.host_id WHERE d.id=? AND d.server_id=?', id, sid); if (!d) throw new HttpError(404, 'no such database'); return d; };
 route('GET', '/api/servers/:id/databases', (c) => { const s = serverFor(c, c.params.id, 'databases.read'); c.json({ limit: s.db_limit, databases: all('SELECT d.*, h.host, h.port, h.public_host FROM server_dbs d JOIN dbhosts h ON h.id=d.host_id WHERE d.server_id=? ORDER BY d.id', s.id).map((d) => dbOut(d, d)) }); });
 route('POST', '/api/servers/:id/databases', async (c) => {
@@ -633,30 +646,196 @@ async function runSchedules() {
     exec('UPDATE schedules SET next_run=? WHERE id=?', Date.now() + sc.every_min * 60000, sc.id);
     const s = rawServer(sc.server_id); if (!s) continue; const node = getNode(s.node_id);
     try {
-      if (sc.type === 'power') { if (sc.payload === 'start' || sc.payload === 'restart') await pushConfig({ ...s, node }); await wings(node, 'POST', `/servers/${s.id}/power`, { action: sc.payload }, { timeout: 60000 }); }
+      if (sc.type === 'power') { if (sc.payload === 'start' || sc.payload === 'restart') await pushConfig({ ...s, node }); await wings(node, 'POST', `/servers/${s.id}/power`, { action: sc.payload }, { timeout: 60000 }); await setExpected({ ...s, node }, sc.payload); }
       else if (sc.type === 'command') await wings(node, 'POST', `/servers/${s.id}/command`, { command: sc.payload });
       else if (sc.type === 'backup') await wings(node, 'POST', `/servers/${s.id}/backups`, { label: 'sched' }, { timeout: 3600000 });
       record(null, s.id, `schedule "${sc.name}" ran`);
-    } catch (e) { record(null, s.id, `schedule "${sc.name}" failed: ${e.message}`); }
+    } catch (e) { record(null, s.id, `schedule "${sc.name}" failed: ${e.message}`); notify(s.owner_id, `Schedule "${sc.name}" on ${s.name} failed`); }
   }
 }
 setInterval(() => runSchedules().catch(() => {}), 15000).unref();
+
+// ============================ server features ============================
+// "expected" is what the panel last asked for: a crash is a server that should be running but is not.
+async function setExpected(s, action) {
+  if (action === 'stop' || action === 'kill') return exec('UPDATE servers SET expected=? WHERE id=?', 'offline', s.id);
+  const node = s.node || getNode(s.node_id);
+  const live = await wings(node, 'GET', '/servers/' + s.id).catch(() => ({ status: 'offline' }));
+  exec('UPDATE servers SET expected=? WHERE id=?', live.status === 'running' ? 'running' : 'offline', s.id);
+}
+const crashLog = new Map();
+const alertOwner = (row, subject, text) => { notify(row.owner_id, subject); const o = one('SELECT email FROM users WHERE id=?', row.owner_id); if (o) mailLater(o.email, subject, text); };
+const panelLink = (id) => (appUrl() ? `\n${appUrl()}/#/s/${id}\n` : '');
+async function monitorTick() {
+  for (const row of all('SELECT * FROM servers')) {
+    const node = getNode(row.node_id); if (!node) continue;
+    const st = await nodeStatuses(node); const live = st && st[row.id]; if (!live) continue;
+    if (live.status === 'running' && row.expected !== 'running') exec('UPDATE servers SET expected=? WHERE id=?', 'running', row.id);
+    if (live.status !== 'offline' || row.expected !== 'running') continue;
+    const recent = (crashLog.get(row.id) || []).filter((t) => Date.now() - t < 3600000);
+    if (row.auto_restart && recent.length < 5) {
+      recent.push(Date.now()); crashLog.set(row.id, recent);
+      try {
+        await pushConfig({ ...row, node }); await wings(node, 'POST', `/servers/${row.id}/power`, { action: 'start' }, { timeout: 60000 });
+        exec('UPDATE servers SET restarts=restarts+1 WHERE id=?', row.id); record(null, row.id, 'crashed - restarted automatically');
+        alertOwner(row, `${row.name} crashed and was restarted`, `"${row.name}" stopped unexpectedly, so Stratus started it again.\nCheck its console for the cause.\n${panelLink(row.id)}`);
+      } catch (e) { record(null, row.id, 'crashed - automatic restart failed: ' + e.message); }
+    } else {
+      exec('UPDATE servers SET expected=? WHERE id=?', 'offline', row.id);
+      const why = row.auto_restart ? ' - too many restarts in one hour, not trying again' : '';
+      record(null, row.id, 'crashed' + why);
+      alertOwner(row, `${row.name} stopped unexpectedly`, `"${row.name}" stopped and is not running.${why}\n${panelLink(row.id)}`);
+    }
+    nodeCache.delete(node.id);
+  }
+}
+async function sampleTick() {
+  const now = Date.now();
+  for (const node of listNodes()) {
+    const st = await nodeStatuses(node); if (!st) continue;
+    for (const [id, s] of Object.entries(st)) if (s.status === 'running' && one('SELECT 1 AS x FROM servers WHERE id=?', id)) exec('INSERT INTO samples(server_id,ts,cpu,mem) VALUES(?,?,?,?)', id, now, s.cpu || 0, s.mem || 0);
+  }
+  exec('DELETE FROM samples WHERE ts<?', now - 7 * 864e5); exec('DELETE FROM samples WHERE server_id NOT IN (SELECT id FROM servers)');
+}
+setInterval(() => monitorTick().catch((e) => console.error('monitor:', e.message)), CFG.monitor_interval_ms || 15000).unref();
+setInterval(() => sampleTick().catch((e) => console.error('sampler:', e.message)), CFG.sample_interval_ms || 60000).unref();
+
+// copy a server's files between two nodes through a backup archive (the source must be stopped)
+async function moveFiles(srcNode, srcId, dstNode, dstId) {
+  const made = await wings(srcNode, 'POST', `/servers/${srcId}/backups`, { label: 'move' }, { timeout: 3600000 });
+  const q = encodeURIComponent(made.file);
+  try {
+    const r = await wings(srcNode, 'GET', `/servers/${srcId}/backups/download?file=${q}`, undefined, { raw: true, timeout: 3600000 });
+    if (!r.ok) throw new HttpError(502, 'could not read the archive on the source node');
+    const put = await fetch(`${dstNode.url}/servers/${dstId}/upload?path=&name=.stratus-import.tar.gz`, { method: 'PUT', headers: { Authorization: 'Bearer ' + dstNode.token },
+      body: r.body, duplex: 'half', signal: AbortSignal.timeout(3600000) }).catch(() => null);
+    if (!put || !put.ok) throw new HttpError(502, 'could not send the files to the target node');
+    await wings(dstNode, 'POST', `/servers/${dstId}/extract`, { file: '.stratus-import.tar.gz' }, { timeout: 3600000 });
+  } finally { await wings(srcNode, 'DELETE', `/servers/${srcId}/backups?file=${q}`).catch(() => {}); }
+}
+const liveStatus = (s) => wings(s.node, 'GET', '/servers/' + s.id).then((x) => x.status, () => 'unknown');
+
+route('GET', '/api/servers/:id/history', (c) => {
+  const s = serverFor(c, c.params.id); const hours = Math.min(Math.max(+c.q.get('hours') || 24, 1), 168);
+  const rows = all('SELECT ts,cpu,mem FROM samples WHERE server_id=? AND ts>=? ORDER BY ts', s.id, Date.now() - hours * 36e5);
+  const step = Math.max(1, Math.ceil(rows.length / 600)); c.json({ hours, memory: s.memory, points: rows.filter((_, i) => i % step === 0) });
+});
+route('POST', '/api/servers/:id/autorestart', async (c) => {
+  const s = serverFor(c, c.params.id, 'owner'); const on = (await c.body()).enabled ? 1 : 0;
+  exec('UPDATE servers SET auto_restart=? WHERE id=?', on, s.id); record(c.user.id, s.id, 'auto-restart ' + (on ? 'on' : 'off')); c.json({ ok: true });
+});
+route('POST', '/api/servers/:id/clone', async (c) => {
+  needPerm(c, 'servers.all'); const src = serverFor(c, c.params.id, 'owner'); const b = await c.body();
+  if ((await liveStatus(src)) !== 'offline') throw new HttpError(409, 'stop the server before cloning it');
+  const name = str(b.name, 60, 'name'); const node = b.node_id ? getNode(+b.node_id) : src.node; if (!node) throw bad('pick a node');
+  const id = rnd(5), alloc = one('SELECT * FROM allocations WHERE node_id=? AND server_id IS NULL ORDER BY port LIMIT 1', node.id);
+  const row = { id, name, owner_id: src.owner_id, node_id: node.id, egg_id: src.egg_id, memory: src.memory, cmd: src.cmd, image: src.image, stop_cmd: src.stop_cmd, env: src.env, alloc_id: alloc ? alloc.id : null, db_limit: src.db_limit, created: Date.now() };
+  const cols = Object.keys(row);
+  tx(() => { exec(`INSERT INTO servers(${cols.join(',')}) VALUES(${cols.map(() => '?').join(',')})`, ...cols.map((k) => row[k])); if (alloc) exec('UPDATE allocations SET server_id=? WHERE id=?', id, alloc.id); });
+  try { await pushConfig({ ...row, node }); await moveFiles(src.node, src.id, node, id); }
+  catch (e) { await wings(node, 'DELETE', `/servers/${id}?purge=1`).catch(() => {}); exec('DELETE FROM servers WHERE id=?', id); throw e; }
+  record(c.user.id, id, `cloned from ${src.name}`); notify(c.user.id, `Cloned ${src.name} to ${name}`); c.json({ id }, 201);
+});
+route('POST', '/api/servers/:id/transfer', async (c) => {
+  needPerm(c, 'servers.all'); const s = serverFor(c, c.params.id, 'owner'); const target = getNode(+(await c.body()).node_id);
+  if (!target) throw bad('pick a target node'); if (target.id === s.node_id) throw bad('the server is already on that node');
+  if ((await liveStatus(s)) !== 'offline') throw new HttpError(409, 'stop the server before moving it');
+  const oldAllocs = all('SELECT id FROM allocations WHERE server_id=?', s.id).map((x) => x.id), oldPrimary = s.alloc_id, oldNode = s.node;
+  const alloc = one('SELECT * FROM allocations WHERE node_id=? AND server_id IS NULL ORDER BY port LIMIT 1', target.id);
+  const claim = (nodeId, primary, ids) => tx(() => { exec('UPDATE allocations SET server_id=NULL WHERE server_id=?', s.id); for (const a of ids) exec('UPDATE allocations SET server_id=? WHERE id=?', s.id, a); exec('UPDATE servers SET node_id=?, alloc_id=? WHERE id=?', nodeId, primary, s.id); });
+  claim(target.id, alloc ? alloc.id : null, alloc ? [alloc.id] : []);
+  try { await pushConfig({ ...rawServer(s.id), node: target }); await moveFiles(oldNode, s.id, target, s.id); }
+  catch (e) { claim(oldNode.id, oldPrimary, oldAllocs); await wings(target, 'DELETE', `/servers/${s.id}?purge=1`).catch(() => {}); throw e; }
+  await wings(oldNode, 'DELETE', `/servers/${s.id}?purge=1`).catch(() => {});
+  record(c.user.id, s.id, `moved to node ${target.name}`); notify(c.user.id, `Moved ${s.name} to ${target.name}`); c.json({ ok: true, released_ports: Math.max(0, oldAllocs.length - 1) });
+});
+
+// ============================ panel & account features ============================
+const GLOBAL_PERMS = [['servers.create', 'Create servers'], ['servers.all', 'Full control of every server'], ['nodes.manage', 'Manage nodes and ports'],
+  ['eggs.manage', 'Manage eggs and nests'], ['users.manage', 'Create and edit users'], ['settings.manage', 'Change panel settings and database hosts'], ['activity.all', "See everyone's activity"]];
+const GP = new Set(GLOBAL_PERMS.map((x) => x[0]));
+function groupPermSet(uid) { const out = new Set(); for (const r of all('SELECT g.perms FROM user_group_members m JOIN user_groups g ON g.id=m.group_id WHERE m.user_id=?', uid)) for (const p of jparse(r.perms, [])) out.add(p); return out; }
+function hasGlobal(u, perm) { return u.role === 'admin' || groupPermSet(u.id).has(perm); }
+const globalPermsOf = (u) => (u.role === 'admin' ? GLOBAL_PERMS.map((x) => x[0]) : [...groupPermSet(u.id)]);
+function needPerm(c, perm) { if (!hasGlobal(c.user, perm)) throw new HttpError(403, `you need the "${perm}" permission (ask an admin)`); }
+const logLogin = (uid, c, ok) => {
+  exec('INSERT INTO login_log(user_id,ts,ip,agent,ok) VALUES(?,?,?,?,?)', uid, Date.now(), String(c.ip).slice(0, 64), String(c.req.headers['user-agent'] || '').slice(0, 160), ok ? 1 : 0);
+  exec('DELETE FROM login_log WHERE user_id=? AND id NOT IN (SELECT id FROM login_log WHERE user_id=? ORDER BY id DESC LIMIT 100)', uid, uid);
+};
+const normCode = (x) => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+function makeRecoveryCodes(uid) {
+  exec('DELETE FROM recovery_codes WHERE user_id=?', uid); const codes = [];
+  for (let i = 0; i < 8; i++) { const c = rnd(5); const f = c.slice(0, 5) + '-' + c.slice(5, 10); codes.push(f); exec('INSERT INTO recovery_codes(user_id,hash,used) VALUES(?,?,0)', uid, sha(normCode(f))); }
+  return codes;
+}
+function useRecovery(uid, code) {
+  if (!normCode(code)) return false;
+  const r = exec('UPDATE recovery_codes SET used=1 WHERE user_id=? AND hash=? AND used=0', uid, sha(normCode(code)));
+  if (!r.changes) return false;
+  notify(uid, 'A recovery code was used to sign in. If that was not you, change your password and generate new codes.'); return true;
+}
+const HOOK_RE = { discord: /^https:\/\/(discord\.com|discordapp\.com)\/api\/webhooks\/\S+$/, slack: /^https:\/\/hooks\.slack\.com\/services\/\S+$/ };
+const maskUrl = (u) => { try { return new URL(u).host + ' / ...' + u.slice(-6); } catch { return '...'; } };
+function sendHook(w, text) {
+  const msg = '🔔 Stratus: ' + String(text).replace(/@/g, '@\u200b');             // no @everyone pings from panel text
+  const body = JSON.stringify(w.kind === 'slack' ? { text: msg } : { content: msg });
+  fetch(w.url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: AbortSignal.timeout(8000) }).catch((e) => console.error('webhook failed:', e.message));
+}
+function notify(uid, text) {
+  if (!uid) return;
+  exec('INSERT INTO notifications(user_id,ts,text,read) VALUES(?,?,?,0)', uid, Date.now(), String(text).slice(0, 300));
+  exec('DELETE FROM notifications WHERE user_id=? AND id NOT IN (SELECT id FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 200)', uid, uid);
+  for (const w of all('SELECT * FROM webhooks WHERE user_id=?', uid)) sendHook(w, text);
+}
+route('GET', '/api/global-perms', (c) => c.json(GLOBAL_PERMS.map(([key, label]) => ({ key, label }))));
+route('GET', '/api/notifications', (c) => c.json({ unread: one('SELECT COUNT(*) AS n FROM notifications WHERE user_id=? AND read=0', c.user.id).n,
+  items: all('SELECT id,ts,text,read FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 50', c.user.id) }));
+route('POST', '/api/notifications/read', (c) => { exec('UPDATE notifications SET read=1 WHERE user_id=?', c.user.id); c.json({ ok: true }); });
+route('GET', '/api/webhooks', (c) => c.json(all('SELECT id,kind,url FROM webhooks WHERE user_id=? ORDER BY id', c.user.id).map((w) => ({ id: w.id, kind: w.kind, masked: maskUrl(w.url) }))));
+route('POST', '/api/webhooks', async (c) => {
+  const b = await c.body(), kind = b.kind === 'slack' ? 'slack' : 'discord', url = optStr(b.url, 300);
+  if (!HOOK_RE[kind].test(url)) throw bad(kind === 'slack' ? 'use a Slack Incoming Webhook address (https://hooks.slack.com/services/...)' : 'use a Discord webhook address (https://discord.com/api/webhooks/...)');
+  if (one('SELECT COUNT(*) AS n FROM webhooks WHERE user_id=?', c.user.id).n >= 5) throw bad('at most 5 webhooks');
+  exec('INSERT INTO webhooks(user_id,kind,url) VALUES(?,?,?)', c.user.id, kind, url); c.json({ ok: true }, 201);
+});
+route('DELETE', '/api/webhooks/:id', (c) => { exec('DELETE FROM webhooks WHERE id=? AND user_id=?', +c.params.id, c.user.id); c.json({ ok: true }); });
+route('POST', '/api/webhooks/:id/test', (c) => { const w = one('SELECT * FROM webhooks WHERE id=? AND user_id=?', +c.params.id, c.user.id); if (!w) throw new HttpError(404, 'no such webhook'); sendHook(w, 'Test message: webhooks are working.'); c.json({ ok: true }); });
+route('GET', '/api/groups', (c) => { needAdmin(c); c.json(all('SELECT * FROM user_groups ORDER BY name').map((g) => ({ id: g.id, name: g.name, perms: jparse(g.perms, []),
+  members: all('SELECT u.username FROM user_group_members m JOIN users u ON u.id=m.user_id WHERE m.group_id=? ORDER BY u.username', g.id).map((x) => x.username) }))); });
+route('POST', '/api/groups', async (c) => {
+  needAdmin(c); const b = await c.body(), name = str(b.name, 40, 'name'), perms = [...new Set(Array.isArray(b.perms) ? b.perms.map(String) : [])];
+  for (const p of perms) if (!GP.has(p)) throw bad('unknown permission: ' + p);
+  if (one('SELECT 1 AS x FROM user_groups WHERE name=?', name)) throw new HttpError(409, 'a group with that name exists');
+  const r = exec('INSERT INTO user_groups(name,perms) VALUES(?,?)', name, JSON.stringify(perms)); record(c.user.id, null, `created group ${name}`); c.json({ id: Number(r.lastInsertRowid) }, 201);
+});
+route('DELETE', '/api/groups/:id', (c) => { needAdmin(c); exec('DELETE FROM user_groups WHERE id=?', +c.params.id); c.json({ ok: true }); });
+route('POST', '/api/groups/:id/members', async (c) => {
+  needAdmin(c); const u = one('SELECT id FROM users WHERE username=?', str((await c.body()).username, 32, 'username')); if (!u) throw bad('no such user');
+  exec('INSERT OR IGNORE INTO user_group_members(group_id,user_id) VALUES(?,?)', +c.params.id, u.id); c.json({ ok: true });
+});
+route('DELETE', '/api/groups/:id/members/:uid', (c) => { needAdmin(c); exec('DELETE FROM user_group_members WHERE group_id=? AND user_id=?', +c.params.id, +c.params.uid); c.json({ ok: true }); });
+route('GET', '/api/account/logins', (c) => c.json(all('SELECT ts,ip,agent,ok FROM login_log WHERE user_id=? ORDER BY id DESC LIMIT 30', c.user.id)), { sessionOnly: true });
+route('POST', '/api/account/recovery/regenerate', async (c) => {
+  const u = one('SELECT * FROM users WHERE id=?', c.user.id), b = await c.body();
+  if (!(await checkPw(String(b.password || ''), u.pass))) throw new HttpError(403, 'password is wrong');
+  if (!u.totp_on) throw bad('turn on 2FA first'); const codes = makeRecoveryCodes(u.id); record(u.id, null, 'generated new recovery codes'); c.json({ codes });
+}, { sessionOnly: true });
 
 // --- activity
 route('GET', '/api/activity', (c) => {
   const before = +c.q.get('before') || 9e15, lim = Math.min(+c.q.get('limit') || 50, 200), sid = c.q.get('server');
   const sel = 'SELECT a.id,a.ts,a.text,a.server_id,u.username,s.name AS server FROM activity a LEFT JOIN users u ON u.id=a.user_id LEFT JOIN servers s ON s.id=a.server_id';
   if (sid) { serverFor(c, sid); return c.json(all(sel + ' WHERE a.server_id=? AND a.id<? ORDER BY a.id DESC LIMIT ?', sid, before, lim)); }
-  if (c.user.role === 'admin') return c.json(all(sel + ' WHERE a.id<? ORDER BY a.id DESC LIMIT ?', before, lim));
+  if (hasGlobal(c.user, 'activity.all')) return c.json(all(sel + ' WHERE a.id<? ORDER BY a.id DESC LIMIT ?', before, lim));
   c.json(all(sel + ' WHERE a.id<? AND (a.user_id=? OR a.server_id IN (SELECT id FROM servers WHERE owner_id=? UNION SELECT server_id FROM subusers WHERE user_id=?)) ORDER BY a.id DESC LIMIT ?', before, c.user.id, c.user.id, c.user.id, lim));
 });
 
 // --- settings (admin): app URL + email
 route('GET', '/api/settings', (c) => {
-  needAdmin(c); c.json({ app_url: appUrl(), smtp_host: getSetting('smtp_host'), smtp_port: +getSetting('smtp_port', '587'), smtp_secure: getSetting('smtp_secure', 'starttls'), smtp_user: getSetting('smtp_user'), smtp_has_pass: !!getSetting('smtp_pass'), smtp_from: getSetting('smtp_from'), smtp_verify: getSetting('smtp_verify', '1') === '1', mail_ready: mailReady() });
+  needPerm(c, 'settings.manage'); c.json({ app_url: appUrl(), smtp_host: getSetting('smtp_host'), smtp_port: +getSetting('smtp_port', '587'), smtp_secure: getSetting('smtp_secure', 'starttls'), smtp_user: getSetting('smtp_user'), smtp_has_pass: !!getSetting('smtp_pass'), smtp_from: getSetting('smtp_from'), smtp_verify: getSetting('smtp_verify', '1') === '1', mail_ready: mailReady() });
 });
 route('PUT', '/api/settings', async (c) => {
-  needAdmin(c); const b = await c.body(); const url = optStr(b.app_url, 200).replace(/\/$/, '');
+  needPerm(c, 'settings.manage'); const b = await c.body(); const url = optStr(b.app_url, 200).replace(/\/$/, '');
   if (url && !/^https?:\/\/[^\s/]+$/.test(url)) throw bad('the panel URL must look like https://panel.example.com (no path)');
   const secure = ['ssl', 'starttls', 'none'].includes(b.smtp_secure) ? b.smtp_secure : 'starttls'; const from = optStr(b.smtp_from, 200);
   if (from && !EMAIL_RE.test((from.match(/<([^<>\s]+)>/) || [null, from])[1])) throw bad('the From address looks wrong (use name@example.com or Name <name@example.com>)');
@@ -666,7 +845,7 @@ route('PUT', '/api/settings', async (c) => {
   setSetting('smtp_from', from); setSetting('smtp_verify', b.smtp_verify === false ? '0' : '1'); record(c.user.id, null, 'changed email settings'); c.json({ ok: true, mail_ready: mailReady() });
 });
 route('POST', '/api/settings/test-email', async (c) => {
-  needAdmin(c); const to = checkEmail((await c.body()).to, false); try { await sendMail(to, 'Stratus test email', 'If you can read this, email from Stratus works.\n'); } catch (e) { throw new HttpError(502, 'sending failed: ' + e.message); } c.json({ ok: true });
+  needPerm(c, 'settings.manage'); const to = checkEmail((await c.body()).to, false); try { await sendMail(to, 'Stratus test email', 'If you can read this, email from Stratus works.\n'); } catch (e) { throw new HttpError(502, 'sending failed: ' + e.message); } c.json({ ok: true });
 });
 
 // -------------------------------------------------------------- static files

@@ -1,7 +1,23 @@
 'use strict';
 // Stratus Panel UI - vanilla JS, no build step. User data is only ever inserted via textContent.
 const $app = document.getElementById('app');
-let ME = null, CSRF = '', MAIL = false, es = null, timer = null, PERMS = null;
+let ME = null, CSRF = '', MAIL = false, es = null, timer = null, PERMS = null, UNREAD = 0;
+let LANG = localStorage.getItem('stratus.lang') || 'en';
+const THEMES = ['system', 'dark', 'light'];
+function applyPrefs() {
+  const d = document.documentElement, th = localStorage.getItem('stratus.theme') || 'system';
+  if (th === 'system') d.removeAttribute('data-theme'); else d.setAttribute('data-theme', th);
+  d.setAttribute('data-accent', localStorage.getItem('stratus.accent') || 'blue'); d.lang = LANG;
+}
+function cycleTheme() { const cur = localStorage.getItem('stratus.theme') || 'system'; localStorage.setItem('stratus.theme', THEMES[(THEMES.indexOf(cur) + 1) % THEMES.length]); applyPrefs(); route(); }
+const I18N = {
+  en: { 'nav.servers': 'Servers', 'nav.nodes': 'Nodes', 'nav.eggs': 'Eggs', 'nav.users': 'Users', 'nav.settings': 'Settings', 'nav.activity': 'Activity', 'nav.alerts': 'Alerts', 'nav.logout': 'Logout', 'servers.title': 'Servers', 'servers.welcome': 'Welcome back, {name}. Here is what is running.', 'account.title': 'Account' },
+  es: { 'nav.servers': 'Servidores', 'nav.nodes': 'Nodos', 'nav.eggs': 'Plantillas', 'nav.users': 'Usuarios', 'nav.settings': 'Ajustes', 'nav.activity': 'Actividad', 'nav.alerts': 'Avisos', 'nav.logout': 'Salir', 'servers.title': 'Servidores', 'servers.welcome': 'Bienvenido de nuevo, {name}. Esto es lo que está en marcha.', 'account.title': 'Cuenta' },
+  de: { 'nav.servers': 'Server', 'nav.nodes': 'Nodes', 'nav.eggs': 'Vorlagen', 'nav.users': 'Benutzer', 'nav.settings': 'Einstellungen', 'nav.activity': 'Aktivität', 'nav.alerts': 'Hinweise', 'nav.logout': 'Abmelden', 'servers.title': 'Server', 'servers.welcome': 'Willkommen zurück, {name}. Das läuft gerade.', 'account.title': 'Konto' },
+};
+function T(k, vars) { let s = (I18N[LANG] && I18N[LANG][k]) || I18N.en[k] || k; for (const [a, b] of Object.entries(vars || {})) s = s.replace('{' + a + '}', b); return s; }
+const hasG = (p) => !!(ME && ME.perms && ME.perms.includes(p));
+applyPrefs();
 
 // ---------- tiny DOM helpers ----------
 function h(tag, props, ...kids) {
@@ -33,18 +49,22 @@ async function perms() { return PERMS || (PERMS = await api('GET', '/permissions
 
 // ---------- shell ----------
 function shell(active, ...content) {
-  const link = (href, label, key) => h('a', { href, class: active === key ? 'on' : '' }, label);
-  return h('div', {}, h('nav', {}, h('b', {}, '☁ Stratus'), link('#/', 'Servers', 'servers'),
-    ME.role === 'admin' ? [link('#/nodes', 'Nodes', 'nodes'), link('#/eggs', 'Eggs', 'eggs'), link('#/users', 'Users', 'users'), link('#/settings', 'Settings', 'settings')] : null, link('#/activity', 'Activity', 'activity'),
-    h('span', { class: 'sp' }), link('#/account', ME.username, 'account'),
-    h('a', { href: '#', onclick: act(async (e) => { e.preventDefault(); await api('POST', '/logout', {}); ME = null; route(); }) }, 'Logout')), h('main', {}, ...content));
+  const link = (href, label, key, extra) => h('a', { href, class: active === key ? 'on' : '' }, label, extra || null);
+  const th = localStorage.getItem('stratus.theme') || 'system';
+  return h('div', {}, h('nav', {}, h('b', {}, '☁ Stratus'), link('#/', T('nav.servers'), 'servers'),
+    hasG('nodes.manage') ? link('#/nodes', T('nav.nodes'), 'nodes') : null, hasG('eggs.manage') ? link('#/eggs', T('nav.eggs'), 'eggs') : null,
+    hasG('users.manage') ? link('#/users', T('nav.users'), 'users') : null, hasG('settings.manage') ? link('#/settings', T('nav.settings'), 'settings') : null,
+    link('#/activity', T('nav.activity'), 'activity'), link('#/alerts', T('nav.alerts'), 'alerts', UNREAD ? h('span', { class: 'badge' }, String(UNREAD)) : null),
+    h('span', { class: 'sp' }), h('button', { class: 'g sm icon', title: 'Theme: ' + th, onclick: () => cycleTheme() }, th === 'dark' ? '🌙' : th === 'light' ? '☀' : '◐'),
+    link('#/account', ME.username, 'account'),
+    h('a', { href: '#', onclick: act(async (e) => { e.preventDefault(); await api('POST', '/logout', {}); ME = null; route(); }) }, T('nav.logout'))), h('main', {}, ...content));
 }
 const mount = (node) => $app.replaceChildren(node);
 
 // ---------- login / forgot / reset ----------
 function loginView(needCode, creds) {
   const u = field('Username', { autocomplete: 'username', value: creds?.username || '' }), p = field('Password', { type: 'password', autocomplete: 'current-password' });
-  const c = needCode ? field('6-digit 2FA code', { inputmode: 'numeric', autocomplete: 'one-time-code' }) : null; const msg = h('p', { class: 'err' });
+  const c = needCode ? field('6-digit code or recovery code', { inputmode: 'numeric', autocomplete: 'one-time-code' }) : null; const msg = h('p', { class: 'err' });
   const go = async (ev) => { ev.preventDefault(); msg.textContent = '';
     try { const r = await api('POST', '/login', { username: u.value, password: p.value, code: c ? c.value : undefined }); ME = r.user; CSRF = r.csrf; location.hash = '#/'; route(); }
     catch (e) { if (e.data && e.data.need_code) return mount(loginView(true, { username: u.value })); msg.textContent = e.message; } };
@@ -64,15 +84,15 @@ function resetView(token) {
 
 // ---------- servers list + creation ----------
 async function serversView() {
-  const greet = h('p', { class: 'greet' }, `Welcome back, ${ME.username}. Here is what is running.`);
-  const list = h('div', { class: 'card' }, [0, 1, 2].map(() => h('div', { class: 'skel' }))); mount(shell('servers', h('h2', {}, 'Servers'), greet, list));
+  const greet = h('p', { class: 'greet' }, T('servers.welcome', { name: ME.username }));
+  const list = h('div', { class: 'card' }, [0, 1, 2].map(() => h('div', { class: 'skel' }))); mount(shell('servers', h('h2', {}, T('servers.title')), greet, list));
   const draw = async () => {
     const rows = await api('GET', '/servers');
     list.replaceChildren(...(rows.length ? rows.map((s) => h('div', { class: 'row' }, h('div', { class: 'grow' }, h('span', { class: 'dot ' + s.status }), h('b', {}, s.name),
       h('div', { class: 'meta' }, `${s.node}${s.addr ? ' · ' + s.addr : ''}${s.egg ? ' · ' + s.egg : ''} · owner ${s.owner} · ${s.mem}/${s.memory} MB${s.status === 'running' ? ' · CPU ' + s.cpu + '%' : ''}`)), h('a', { class: 'btn', href: '#/s/' + s.id }, 'Manage'))) : ['No servers yet.']));
   };
   await act(draw)(); timer = setInterval(act(draw), 5000);
-  if (ME.role === 'admin') $app.querySelector('main').append(await newServerForm());
+  if (hasG('servers.create')) $app.querySelector('main').append(await newServerForm());
 }
 async function newServerForm() {
   const [nodes, eggs] = await Promise.all([api('GET', '/nodes'), api('GET', '/eggs')]);
@@ -101,12 +121,12 @@ async function serverView(id, tab) {
   const s = await api('GET', '/servers/' + id);
   const tabs = [];
   if (can(s, 'console.read') || can(s, 'power.start') || can(s, 'power.stop') || can(s, 'power.restart') || can(s, 'power.kill') || can(s, 'console.send')) tabs.push(['console', 'Console']);
-  if (can(s, 'files.read')) tabs.push(['files', 'Files']); if (can(s, 'backups.read')) tabs.push(['backups', 'Backups']); tabs.push(['startup', 'Startup'], ['network', 'Network']);
-  if (can(s, 'databases.read')) tabs.push(['databases', 'Databases']); if (can(s, 'schedules.manage')) tabs.push(['schedules', 'Schedules']); if (can(s, 'users.manage')) tabs.push(['sharing', 'Sharing']); if (ME.role === 'admin') tabs.push(['settings', 'Settings']);
+  tabs.push(['stats', 'Stats']); if (can(s, 'files.read')) tabs.push(['files', 'Files']); if (can(s, 'backups.read')) tabs.push(['backups', 'Backups']); tabs.push(['startup', 'Startup'], ['network', 'Network']);
+  if (can(s, 'databases.read')) tabs.push(['databases', 'Databases']); if (can(s, 'schedules.manage')) tabs.push(['schedules', 'Schedules']); if (can(s, 'users.manage')) tabs.push(['sharing', 'Sharing']); if (hasG('servers.all')) tabs.push(['settings', 'Settings']);
   tab = tabs.some((t) => t[0] === tab) ? tab : tabs[0][0];
   const body = h('div'); mount(shell('servers', h('a', { href: '#/' }, '← Servers'), h('h2', {}, s.name, s.addr ? h('span', { class: 'pill addr' }, s.addr) : null),
     h('div', { class: 'tabs' }, tabs.map(([k, l]) => h('button', { class: tab === k ? 'on' : '', onclick: () => { location.hash = `#/s/${id}/${k}`; } }, l))), body));
-  await ({ console: consoleTab, files: filesTab, backups: backupsTab, startup: startupTab, network: networkTab, databases: databasesTab, schedules: schedulesTab, sharing: sharingTab, settings: settingsTab })[tab](body, s);
+  await ({ console: consoleTab, stats: statsTab, files: filesTab, backups: backupsTab, startup: startupTab, network: networkTab, databases: databasesTab, schedules: schedulesTab, sharing: sharingTab, settings: settingsTab })[tab](body, s);
 }
 
 function consoleTab(body, s) {
@@ -223,6 +243,7 @@ async function sharingTab(body, s) {
 }
 
 async function settingsTab(body, s) {
+  await automationCards(body, s);
   const f = { name: field('Name', { value: s.name }), owner: field('Owner', { value: s.owner }), memory: field('Memory MB', { value: s.memory }), cmd: field('Start command', { value: s.cmd || '' }), image: field('Docker image', { value: s.image || '' }), stop_cmd: field('Stop command', { value: s.stop_cmd || '' }), db_limit: field('Database limit', { value: s.db_limit }) };
   const purge = h('input', { type: 'checkbox' });
   body.append(h('div', { class: 'card' }, h('h3', {}, 'Settings'), ...Object.values(f), h('p', { class: 'meta' }, 'Command, image and memory apply the next time the server starts. Use {{PORT}}, {{MEMORY}}, {{SERVER_IP}} and egg variables like {{JARFILE}} in the command.'),
@@ -233,7 +254,7 @@ async function settingsTab(body, s) {
 
 // ---------- admin: nodes + allocations ----------
 async function nodesView() {
-  if (ME.role !== 'admin') return (location.hash = '#/'); const box = h('div'); mount(shell('nodes', h('h2', {}, 'Nodes'), box)); const open = new Set();
+  if (!hasG('nodes.manage')) return (location.hash = '#/'); const box = h('div'); mount(shell('nodes', h('h2', {}, 'Nodes'), box)); const open = new Set();
   const draw = async () => { const rows = await api('GET', '/nodes'); const f = { name: field('Name'), url: field('Wings URL, e.g. http://10.0.0.5:9090'), token: field('Token', { type: 'password' }) }; const cards = [];
     for (const n of rows) { const det = h('div'); if (open.has(n.id)) det.append(await allocPanel(n, draw));
       cards.push(h('div', {}, h('div', { class: 'row' }, h('div', { class: 'grow' }, h('span', { class: 'dot ' + (n.online ? 'running' : 'offline') }), h('b', {}, n.name), ' ', h('span', { class: 'pill' }, n.servers + ' servers'), ' ', h('span', { class: 'pill' }, `${n.free_allocations}/${n.allocations} ports free`),
@@ -250,7 +271,7 @@ async function allocPanel(n, redraw) {
 
 // ---------- admin: eggs ----------
 async function eggsView() {
-  if (ME.role !== 'admin') return (location.hash = '#/'); const box = h('div'); mount(shell('eggs', h('h2', {}, 'Eggs & nests'), box));
+  if (!hasG('eggs.manage')) return (location.hash = '#/'); const box = h('div'); mount(shell('eggs', h('h2', {}, 'Eggs & nests'), box));
   const draw = async () => { const nests = await api('GET', '/nests'); const nn = field('New nest name'), nd = field('Description (optional)'), imp = h('textarea', { placeholder: 'Paste an exported egg JSON here', rows: 6 }), impNest = h('select', {}, nests.map((n) => h('option', { value: n.id }, n.name)));
     box.replaceChildren(h('p', { class: 'meta' }, 'An egg is a template for a kind of server: start command, Docker image, variables and optional downloads. Nests group eggs.'),
       ...nests.map((n) => h('div', { class: 'card' }, h('div', { class: 'bar' }, h('h3', { class: 'grow' }, n.name, n.description ? h('span', { class: 'meta' }, '  ' + n.description) : null), h('button', { class: 'sm', onclick: () => eggEditor(null, n.id, draw) }, 'New egg'),
@@ -280,7 +301,7 @@ async function eggsView() {
 
 // ---------- admin: users ----------
 async function usersView() {
-  if (ME.role !== 'admin') return (location.hash = '#/'); const box = h('div'); mount(shell('users', h('h2', {}, 'Users'), box));
+  if (!hasG('users.manage')) return (location.hash = '#/'); const box = h('div'); mount(shell('users', h('h2', {}, 'Users'), box, h('div', { id: 'groups' })));
   const draw = async () => { const rows = await api('GET', '/users'); const f = { u: field('Username'), e: field('Email (optional)', { type: 'email' }), p: field('Password (min 8; leave empty when sending an invite)', { type: 'password' }) }, role = h('select', {}, h('option', { value: 'user' }, 'user'), h('option', { value: 'admin' }, 'admin')), inv = check('Email an invitation link instead of setting a password' + (MAIL ? '' : ' (set up email in Settings first)'), false); inv.input.disabled = !MAIL;
     box.replaceChildren(h('div', { class: 'card' }, rows.map((u) => h('div', { class: 'row' }, h('div', { class: 'grow' }, h('b', {}, u.username), ' ', h('span', { class: 'pill' }, u.role), u.totp_on ? h('span', { class: 'pill' }, '2FA') : null, h('div', { class: 'meta' }, u.email || 'no email')),
       h('button', { class: 'g sm', onclick: act(async () => { const e = prompt('Email for ' + u.username + ' (empty to clear)', u.email || ''); if (e !== null) { await api('PATCH', '/users/' + u.id, { email: e }); await draw(); } }) }, 'Email'),
@@ -290,11 +311,12 @@ async function usersView() {
         h('button', { class: 'k sm', onclick: act(async () => { if (confirm('Delete ' + u.username + '?')) { await api('DELETE', '/users/' + u.id); await draw(); } }) }, 'Delete')] : null))),
       h('div', { class: 'card' }, h('h3', {}, 'New user'), f.u, f.e, f.p, role, inv.el, h('button', { onclick: act(async () => { const r = await api('POST', '/users', { username: f.u.value, email: f.e.value, password: f.p.value, role: role.value, invite: inv.input.checked }); toast(r.invite_sent ? 'User created, invitation sent' : 'User created'); await draw(); }) }, 'Create')));
   }; await act(draw)();
+  await groupsCard(document.getElementById('groups'));
 }
 
 // ---------- admin: settings (email + database hosts) ----------
 async function settingsView() {
-  if (ME.role !== 'admin') return (location.hash = '#/'); const box = h('div'); mount(shell('settings', h('h2', {}, 'Settings'), box));
+  if (!hasG('settings.manage')) return (location.hash = '#/'); const box = h('div'); mount(shell('settings', h('h2', {}, 'Settings'), box));
   const draw = async () => { const s = await api('GET', '/settings'), hosts = await api('GET', '/dbhosts');
     const f = { app_url: field('https://panel.example.com', { value: s.app_url }), smtp_host: field('SMTP host, e.g. smtp.example.com', { value: s.smtp_host }), smtp_port: field('Port', { value: s.smtp_port }), smtp_user: field('SMTP username (optional)', { value: s.smtp_user }), smtp_pass: field(s.smtp_has_pass ? 'SMTP password (saved; type to change)' : 'SMTP password', { type: 'password' }), smtp_from: field('From, e.g. Stratus <noreply@example.com>', { value: s.smtp_from }) };
     const sec = h('select', {}, h('option', { value: 'starttls' }, 'STARTTLS (usually port 587)'), h('option', { value: 'ssl' }, 'SSL/TLS (usually port 465)'), h('option', { value: 'none' }, 'None (only for a local mail server)')); sec.value = s.smtp_secure; const ver = check('Verify the mail server certificate', s.smtp_verify); const to = field('Send a test email to', { type: 'email', value: ME.email || '' });
@@ -318,7 +340,7 @@ async function activityView() {
 
 // ---------- account: password, email, 2FA, API keys ----------
 async function accountView() {
-  const box = h('div'); mount(shell('account', h('h2', {}, 'Account'), box));
+  const box = h('div'); mount(shell('account', h('h2', {}, T('account.title')), box, h('div', { id: 'acct-extra' })));
   const draw = async () => { const me = (await api('GET', '/me')).user; ME = me; const keys = await api('GET', '/keys');
     const f = { o: field('Current password', { type: 'password' }), n: field('New password (min 8)', { type: 'password' }) }, em = field('Email address', { type: 'email', value: me.email || '' }), emp = field('Your password (to confirm)', { type: 'password' }), tf = h('div');
     const kn = field('Key name, e.g. backup script'), ks = h('select', {}, h('option', { value: 'full' }, 'Full access (acts as you)'), h('option', { value: 'read' }, 'Read-only')), kip = field('Only allow from these IPs (optional, comma-separated)'), fresh = h('div');
@@ -331,8 +353,117 @@ async function accountView() {
         h('h3', {}, 'New key'), kn, ks, kip, h('button', { onclick: act(async () => { const r = await api('POST', '/keys', { name: kn.value, scope: ks.value, allowed_ips: kip.value }); await draw(); $app.querySelector('main').prepend(h('div', { class: 'card newkey' }, h('b', {}, 'Your new API key (shown once):'), h('code', { class: 'secret' }, r.key), h('button', { class: 'g sm', onclick: copy(r.key) }, 'Copy'))); }) }, 'Create key')));
     if (me.totp_on) { const pw = field('Your password', { type: 'password' }); tf.append(pw, h('button', { class: 'k', onclick: act(async () => { await api('POST', '/account/2fa/disable', { password: pw.value }); await draw(); }) }, 'Disable 2FA')); }
     else tf.append(h('button', { onclick: act(async () => { const r = await api('POST', '/account/2fa/setup', {}); const code = field('6-digit code from your authenticator', { inputmode: 'numeric' });
-      tf.replaceChildren(h('p', {}, 'Add this secret to an authenticator app (Google Authenticator, Aegis, 1Password...):'), h('code', {}, r.secret), h('p', { class: 'meta' }, r.uri), code, h('button', { onclick: act(async () => { await api('POST', '/account/2fa/enable', { code: code.value }); await draw(); }) }, 'Enable')); }) }, 'Set up 2FA'));
+      tf.replaceChildren(h('p', {}, 'Add this secret to an authenticator app (Google Authenticator, Aegis, 1Password...):'), h('code', {}, r.secret), h('p', { class: 'meta' }, r.uri), code, h('button', { onclick: act(async () => { const er = await api('POST', '/account/2fa/enable', { code: code.value }); await draw(); showCodes(er.recovery_codes); }) }, 'Enable')); }) }, 'Set up 2FA'));
   }; await act(draw)();
+  await accountExtras(document.getElementById('acct-extra'));
+}
+
+// ---------- server features UI ----------
+function plot(cv, data, max, color) {
+  const w = cv.clientWidth * devicePixelRatio, ht = cv.clientHeight * devicePixelRatio; if (!w) return; cv.width = w; cv.height = ht;
+  const x = cv.getContext('2d'); x.clearRect(0, 0, w, ht); if (data.length < 2) return;
+  x.strokeStyle = color; x.lineWidth = 2 * devicePixelRatio; x.beginPath();
+  data.forEach((v, i) => { const px = (i / (data.length - 1)) * w, py = ht - (Math.min(v, max) / max) * (ht - 6) - 3; i ? x.lineTo(px, py) : x.moveTo(px, py); }); x.stroke();
+}
+async function statsTab(body, s) {
+  const hours = h('select', {}, [[1, 'Last hour'], [6, 'Last 6 hours'], [24, 'Last 24 hours'], [168, 'Last 7 days']].map(([v, l]) => h('option', { value: v }, l)));
+  hours.value = '24'; const summary = h('div', { class: 'stats' }), cpuC = h('canvas', { class: 'chart' }), memC = h('canvas', { class: 'chart' });
+  const stat = (label, val) => h('div', { class: 'card' }, h('div', { class: 'meta' }, label), h('div', { class: 'big' }, val));
+  const load = act(async () => {
+    const r = await api('GET', `/servers/${s.id}/history?hours=${hours.value}`), p = r.points;
+    if (!p.length) { summary.replaceChildren(h('div', { class: 'meta' }, 'No samples in this period yet. Samples are taken every minute while the server is running.')); plot(cpuC, [], 100, ''); plot(memC, [], 1, ''); return; }
+    const cpu = p.map((x) => x.cpu), mem = p.map((x) => x.mem), avg = (a) => Math.round(a.reduce((x, y) => x + y, 0) / a.length);
+    summary.replaceChildren(stat('Average CPU', avg(cpu) + '%'), stat('Peak CPU', Math.max(...cpu) + '%'), stat('Average memory', avg(mem) + ' MB'), stat('Peak memory', Math.max(...mem) + ' / ' + r.memory + ' MB'));
+    plot(cpuC, cpu, Math.max(100, ...cpu), '#5b8cff'); plot(memC, mem, Math.max(r.memory, ...mem), '#2fd27d');
+  });
+  hours.addEventListener('change', load);
+  body.append(h('div', { class: 'card' }, h('div', { class: 'bar' }, h('h3', { class: 'grow' }, 'Resource history'), hours), summary),
+    h('div', { class: 'card' }, h('div', { class: 'meta' }, 'CPU %'), cpuC, h('div', { class: 'meta' }, 'Memory MB'), memC),
+    h('p', { class: 'meta' }, 'Samples are taken every minute while the server runs. Player counts need a game-specific query, which Stratus does not include yet.'));
+  await load();
+}
+async function automationCards(body, s) {
+  const ar = check('Restart automatically after a crash (the owner is emailed)', s.auto_restart); const cards = [];
+  cards.push(h('div', { class: 'card' }, h('h3', {}, 'Crash recovery'), ar.el,
+    h('p', { class: 'meta' }, `Restarts so far: ${s.restarts || 0}. Stratus gives up after 5 automatic restarts in an hour. Stopping the server yourself never triggers a restart.`),
+    h('button', { onclick: act(async () => { await api('POST', `/servers/${s.id}/autorestart`, { enabled: ar.input.checked }); toast('Saved'); }) }, 'Save')));
+  if (hasG('servers.all')) {
+    const nodes = await api('GET', '/nodes'), name = field('Name for the copy', { value: s.name + ' (copy)' });
+    const cloneNode = h('select', {}, nodes.map((n) => h('option', { value: n.id }, n.name))); const cur = nodes.find((n) => n.name === s.node); if (cur) cloneNode.value = cur.id;
+    cards.push(h('div', { class: 'card' }, h('h3', {}, 'Clone'), h('p', { class: 'meta' }, 'Copies the files and settings into a new server. The server must be stopped.'), name, h('label', { class: 'meta' }, 'Node'), cloneNode,
+      h('button', { onclick: act(async () => { const r = await api('POST', `/servers/${s.id}/clone`, { name: name.value, node_id: +cloneNode.value }); toast('Cloned'); location.hash = '#/s/' + r.id; }) }, 'Clone server')));
+    const others = nodes.filter((n) => n.name !== s.node), moveNode = h('select', {}, others.map((n) => h('option', { value: n.id }, n.name + (n.online ? '' : ' (offline)'))));
+    cards.push(h('div', { class: 'card' }, h('h3', {}, 'Move to another node'),
+      h('p', { class: 'meta' }, 'Copies the files to another node and removes them from this one. The server must be stopped. Extra ports are released; the primary port is reassigned on the new node.'),
+      others.length ? [moveNode, h('button', { class: 'g', onclick: act(async () => { if (!confirm('Move this server? Files are copied, then removed from the current node.')) return; await api('POST', `/servers/${s.id}/transfer`, { node_id: +moveNode.value }); toast('Moved'); location.hash = '#/s/' + s.id; route(); }) }, 'Move server')] : h('div', { class: 'meta' }, 'Add another node first.')));
+  }
+  body.prepend(...cards.reverse());
+}
+
+
+// ---------- alerts + webhooks ----------
+async function alertsView() {
+  const box = h('div'); mount(shell('alerts', h('h2', {}, T('nav.alerts')), box));
+  const draw = async () => {
+    const n = await api('GET', '/notifications'); UNREAD = n.unread; const hooks = await api('GET', '/webhooks');
+    const kind = h('select', {}, h('option', { value: 'discord' }, 'Discord'), h('option', { value: 'slack' }, 'Slack')), url = field('Webhook address');
+    box.replaceChildren(
+      h('div', { class: 'card' }, h('div', { class: 'bar' }, h('h3', { class: 'grow' }, 'Notifications', n.unread ? h('span', { class: 'pill' }, n.unread + ' new') : null),
+        h('button', { class: 'g sm', onclick: act(async () => { await api('POST', '/notifications/read', {}); await draw(); }) }, 'Mark all read')),
+        n.items.length ? n.items.map((x) => h('div', { class: 'row' + (x.read ? '' : ' unread') }, h('div', { class: 'grow' }, x.text), h('span', { class: 'meta' }, fmtTime(x.ts)))) :
+          h('div', { class: 'meta' }, 'Nothing yet. Crashes, finished moves and clones, and recovery-code use appear here.')),
+      h('div', { class: 'card' }, h('h3', {}, 'Send notifications to Discord or Slack'),
+        h('p', { class: 'meta' }, 'Everything above is also posted to these webhooks. Only Discord and Slack addresses are accepted.'),
+        hooks.length ? hooks.map((w) => h('div', { class: 'row' }, h('div', { class: 'grow' }, h('b', {}, w.kind), ' ', h('span', { class: 'meta' }, w.masked)),
+          h('button', { class: 'g sm', onclick: act(async () => { await api('POST', `/webhooks/${w.id}/test`); toast('Test sent'); }) }, 'Test'),
+          h('button', { class: 'k sm', onclick: act(async () => { await api('DELETE', `/webhooks/${w.id}`); await draw(); }) }, 'Delete'))) : h('div', { class: 'meta' }, 'No webhooks yet.'),
+        h('div', { class: 'bar' }, kind, url, h('button', { onclick: act(async () => { await api('POST', '/webhooks', { kind: kind.value, url: url.value }); toast('Webhook added'); await draw(); }) }, 'Add webhook'))));
+  };
+  await act(draw)();
+}
+
+// ---------- account extras: appearance, recovery codes, sign-in log ----------
+function showCodes(codes) {
+  $app.querySelector('main').prepend(h('div', { class: 'card newkey' }, h('b', {}, 'Your recovery codes (shown once; store them safely):'),
+    h('div', { class: 'codes' }, codes.map((c) => h('code', {}, c))), h('button', { class: 'g sm', onclick: copy(codes.join('\n')) }, 'Copy all')));
+}
+async function accountExtras(box) {
+  const logins = await api('GET', '/account/logins');
+  const lang = h('select', {}, [['en', 'English'], ['es', 'Español'], ['de', 'Deutsch']].map(([v, l]) => h('option', { value: v }, l))); lang.value = LANG;
+  lang.addEventListener('change', () => { LANG = lang.value; localStorage.setItem('stratus.lang', LANG); route(); });
+  const th = h('select', {}, [['system', 'Match my system'], ['dark', 'Dark'], ['light', 'Light']].map(([v, l]) => h('option', { value: v }, l))); th.value = localStorage.getItem('stratus.theme') || 'system';
+  th.addEventListener('change', () => { localStorage.setItem('stratus.theme', th.value); applyPrefs(); route(); });
+  const swatches = ['blue', 'violet', 'emerald', 'rose'].map((a) => h('button', { class: 'swatch s-' + a, title: a, onclick: () => { localStorage.setItem('stratus.accent', a); applyPrefs(); route(); } }));
+  const pw = field('Your password (to generate new codes)', { type: 'password' });
+  box.replaceChildren(
+    h('div', { class: 'card' }, h('h3', {}, 'Appearance'), h('label', { class: 'meta' }, 'Theme'), th, h('label', { class: 'meta' }, 'Accent colour'), h('div', { class: 'bar' }, swatches),
+      h('label', { class: 'meta' }, 'Language'), lang, h('p', { class: 'meta' }, 'Language covers the navigation and the main headings; other text is still English. Choices are saved in this browser.')),
+    h('div', { class: 'card' }, h('h3', {}, 'Recovery codes'), h('p', { class: 'meta' }, 'Each code signs you in once, if you lose your authenticator. Codes appear when you turn on 2FA. Generating new ones invalidates the old ones.'),
+      pw, h('button', { onclick: act(async () => { const r = await api('POST', '/account/recovery/regenerate', { password: pw.value }); pw.value = ''; showCodes(r.codes); }) }, 'Generate new recovery codes')),
+    h('div', { class: 'card' }, h('h3', {}, 'Recent sign-ins'), logins.length ? logins.map((x) => h('div', { class: 'row' },
+      h('div', { class: 'grow' }, h('span', { class: 'pill' }, x.ok ? 'signed in' : 'failed'), ' ', h('span', { class: 'meta' }, x.ip)),
+      h('span', { class: 'meta' }, String(x.agent || '').slice(0, 48)), h('span', { class: 'meta' }, fmtTime(x.ts)))) : h('div', { class: 'meta' }, 'No sign-ins yet.')));
+}
+
+// ---------- admin: permission groups ----------
+async function groupsCard(box) {
+  if (!box || ME.role !== 'admin') return;
+  const catalog = await api('GET', '/global-perms'); const label = (k) => (catalog.find((p) => p.key === k) || {}).label || k;
+  let groups = [];
+  const reload = async () => { groups = await api('GET', '/groups'); render(); };
+  const render = () => {
+    const name = field('Group name, e.g. Moderators'), boxes = catalog.map((p) => check(p.label, false));
+    box.replaceChildren(h('div', { class: 'card' }, h('h3', {}, 'Permission groups'),
+      h('p', { class: 'meta' }, 'A group grants panel-wide permissions to its members, on top of per-server sharing. Only admins manage groups. "Full control of every server" lets members manage all servers, so grant it carefully.'),
+      groups.length ? groups.map((g) => { const u = field('Username to add'); return h('div', { class: 'card sub' }, h('div', { class: 'bar' }, h('b', { class: 'grow' }, g.name),
+        h('button', { class: 'k sm', onclick: act(async () => { if (confirm('Delete group ' + g.name + '?')) { await api('DELETE', '/groups/' + g.id); await reload(); } }) }, 'Delete group')),
+        h('div', { class: 'meta' }, 'Permissions: ' + (g.perms.map(label).join(', ') || 'none')),
+        h('div', { class: 'meta' }, 'Members: ' + (g.members.join(', ') || 'none')),
+        h('div', { class: 'bar' }, u, h('button', { class: 'g sm', onclick: act(async () => { await api('POST', `/groups/${g.id}/members`, { username: u.value }); await reload(); }) }, 'Add member'))); }) : h('div', { class: 'meta' }, 'No groups yet.')),
+      h('div', { class: 'card' }, h('h3', {}, 'New group'), name, h('div', { class: 'perms' }, h('div', { class: 'grid' }, boxes.map((b) => b.el))),
+        h('button', { onclick: act(async () => { const perms = catalog.filter((p, i) => boxes[i].input.checked).map((p) => p.key); await api('POST', '/groups', { name: name.value, perms }); toast('Group created'); await reload(); }) }, 'Create group')));
+  };
+  await act(reload)();
 }
 
 // ---------- router ----------
@@ -344,8 +475,9 @@ async function routeInner() {
   stop(); const p = location.hash.replace(/^#\/?/, '').split('/');
   if (p[0] === 'reset' && p[1]) return resetView(p[1]); if (p[0] === 'forgot') return forgotView();
   if (!ME) { try { const r = await api('GET', '/me'); ME = r.user; CSRF = r.csrf; MAIL = r.mail; } catch { return loginView(); } }
+  try { UNREAD = (await api('GET', '/notifications')).unread; } catch {}
   try {
-    if (p[0] === 's' && p[1]) await serverView(p[1], p[2]); else if (p[0] === 'nodes') await nodesView(); else if (p[0] === 'eggs') await eggsView(); else if (p[0] === 'users') await usersView(); else if (p[0] === 'settings') await settingsView();
+    if (p[0] === 's' && p[1]) await serverView(p[1], p[2]); else if (p[0] === 'alerts') await alertsView(); else if (p[0] === 'nodes') await nodesView(); else if (p[0] === 'eggs') await eggsView(); else if (p[0] === 'users') await usersView(); else if (p[0] === 'settings') await settingsView();
     else if (p[0] === 'activity') await activityView(); else if (p[0] === 'account') await accountView(); else await serversView();
   } catch (e) { mount(shell('', h('div', { class: 'card err' }, e.message, ' ', h('a', { href: '#/' }, 'Back')))); }
 }
