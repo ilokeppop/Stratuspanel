@@ -6,7 +6,7 @@
 const http = require('node:http'), fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
 const net = require('node:net'), tls = require('node:tls'), os = require('node:os'), zlib = require('node:zlib');
 const { Readable } = require('node:stream'), { promisify } = require('node:util'), { once } = require('node:events');
-const { execFile, spawnSync } = require('node:child_process');
+const { execFile, spawn, spawnSync } = require('node:child_process');
 const { DatabaseSync } = require('node:sqlite');
 
 const CFG = (() => { try { return JSON.parse(fs.readFileSync(process.env.STRATUS_CONFIG || '/etc/stratus/config.json', 'utf8')); } catch { return {}; } })();
@@ -49,6 +49,8 @@ addCol('servers', 'egg_id', 'INTEGER'); addCol('servers', 'env', "TEXT NOT NULL 
 addCol('subusers', 'permissions', "TEXT NOT NULL DEFAULT ''");
 addCol('servers', 'auto_restart', 'INTEGER NOT NULL DEFAULT 0'); addCol('servers', 'expected', "TEXT NOT NULL DEFAULT 'offline'"); addCol('servers', 'restarts', 'INTEGER NOT NULL DEFAULT 0');
 addCol('servers', 'cpu_limit', 'INTEGER NOT NULL DEFAULT 0'); addCol('servers', 'disk_limit', 'INTEGER NOT NULL DEFAULT 0'); addCol('servers', 'pids_limit', 'INTEGER NOT NULL DEFAULT 0');
+addCol('servers', 'tags', "TEXT NOT NULL DEFAULT '[]'"); addCol('servers', 'join_info', "TEXT NOT NULL DEFAULT ''"); addCol('servers', 'query_type', "TEXT NOT NULL DEFAULT ''");
+addCol('servers', 'players', "TEXT NOT NULL DEFAULT ''"); addCol('servers', 'idle_minutes', 'INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE TABLE IF NOT EXISTS samples(server_id TEXT NOT NULL, ts INTEGER NOT NULL, cpu INTEGER NOT NULL, mem INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS samples_s ON samples(server_id, ts);');
 db.exec(`
 CREATE TABLE IF NOT EXISTS recovery_codes(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
@@ -197,7 +199,7 @@ function keyAuth(secret, ip, method) {
 const PERMS = [
   ['console.read', 'Console', 'View the console'], ['console.send', 'Console', 'Send commands'],
   ['power.start', 'Power', 'Start'], ['power.stop', 'Power', 'Stop'], ['power.restart', 'Power', 'Restart'], ['power.kill', 'Power', 'Kill'],
-  ['files.read', 'Files', 'Browse, read and download'], ['files.write', 'Files', 'Create, edit, upload, rename'], ['files.delete', 'Files', 'Delete'],
+  ['files.read', 'Files', 'Browse, read and download'], ['files.write', 'Files', 'Create, edit, upload, rename'], ['files.delete', 'Files', 'Delete'], ['sftp.access', 'Files', 'SFTP login (FileZilla, WinSCP)'],
   ['backups.read', 'Backups', 'List and download'], ['backups.create', 'Backups', 'Create'], ['backups.restore', 'Backups', 'Restore'], ['backups.delete', 'Backups', 'Delete'],
   ['startup.edit', 'Startup', 'Edit startup variables'], ['network.manage', 'Network', 'Manage allocations'], ['schedules.manage', 'Schedules', 'Manage schedules'],
   ['databases.read', 'Databases', 'View databases and passwords'], ['databases.manage', 'Databases', 'Create, rotate, delete'], ['users.manage', 'Sharing', 'Manage who has access'],
@@ -446,12 +448,12 @@ route('POST', '/api/eggs/import', async (c) => {
 
 // --- servers
 route('GET', '/api/servers', async (c) => {
-  const sel = 'SELECT s.id,s.name,s.memory,s.node_id,u.username AS owner,(SELECT ip||\':\'||port FROM allocations a WHERE a.id=s.alloc_id) AS addr,(SELECT name FROM eggs e WHERE e.id=s.egg_id) AS egg FROM servers s JOIN users u ON u.id=s.owner_id';
+  const sel = 'SELECT s.id,s.name,s.memory,s.node_id,u.username AS owner,(SELECT ip||\':\'||port FROM allocations a WHERE a.id=s.alloc_id) AS addr,(SELECT name FROM eggs e WHERE e.id=s.egg_id) AS egg, s.tags, s.players, s.join_info, s.query_type FROM servers s JOIN users u ON u.id=s.owner_id';
   const rows = hasGlobal(c.user, 'servers.all') ? all(sel + ' ORDER BY s.name') : all(sel + ' WHERE s.owner_id=? OR EXISTS(SELECT 1 FROM subusers x WHERE x.server_id=s.id AND x.user_id=?) ORDER BY s.name', c.user.id, c.user.id);
   const nodes = new Map(listNodes().map((n) => [n.id, n])); const st = new Map();
   await Promise.all([...new Set(rows.map((r) => r.node_id))].map(async (nid) => st.set(nid, await nodeStatuses(nodes.get(nid)))));
   c.json(rows.map((r) => { const m = st.get(r.node_id); const s = m && m[r.id];
-    return { id: r.id, name: r.name, owner: r.owner, memory: r.memory, node: nodes.get(r.node_id).name, addr: r.addr, egg: r.egg, status: !m ? 'unknown' : (s ? s.status : 'offline'), mem: s ? s.mem : 0, cpu: s ? s.cpu : 0 }; }));
+    return { id: r.id, name: r.name, owner: r.owner, memory: r.memory, node: nodes.get(r.node_id).name, addr: r.addr, egg: r.egg, tags: jparse(r.tags, []), players: r.players, join_info: r.join_info, query_type: r.query_type, status: !m ? 'unknown' : (s ? s.status : 'offline'), mem: s ? s.mem : 0, cpu: s ? s.cpu : 0 }; }));
 });
 const buildEnv = (egg, given) => {
   const defs = egg ? jparse(egg.variables, []) : [], out = {}; given = given && typeof given === 'object' ? given : {};
@@ -488,7 +490,7 @@ route('GET', '/api/servers/:id', async (c) => {
   try { live = await wings(s.node, 'GET', '/servers/' + s.id, undefined, { timeout: 4000 }); delete live.lines; } catch {}
   const addr = one('SELECT ip,port FROM allocations WHERE id=?', s.alloc_id);
   c.json({ id: s.id, name: s.name, owner: s.owner, node: s.node.name, memory: s.memory, egg: (one('SELECT name FROM eggs WHERE id=?', s.egg_id) || {}).name || null, addr: addr ? `${addr.ip}:${addr.port}` : null,
-    cmd: s.is_owner ? s.cmd : undefined, image: s.image, stop_cmd: s.stop_cmd, db_limit: s.db_limit, cpu_limit: s.cpu_limit, disk_limit: s.disk_limit, pids_limit: s.pids_limit, auto_restart: !!s.auto_restart, restarts: s.restarts, can_manage: s.is_owner, permissions: s.permissions, ...live });
+    cmd: s.is_owner ? s.cmd : undefined, image: s.image, stop_cmd: s.stop_cmd, db_limit: s.db_limit, cpu_limit: s.cpu_limit, disk_limit: s.disk_limit, pids_limit: s.pids_limit, tags: jparse(s.tags, []), join_info: s.join_info, query_type: s.query_type, idle_minutes: s.idle_minutes, players: s.players, auto_restart: !!s.auto_restart, restarts: s.restarts, can_manage: s.is_owner, permissions: s.permissions, ...live });
 });
 route('PATCH', '/api/servers/:id', async (c) => {
   needPerm(c, 'servers.all'); const s = serverFor(c, c.params.id, 'owner'), b = await c.body();
@@ -498,6 +500,7 @@ route('PATCH', '/api/servers/:id', async (c) => {
   const row = { ...rawServer(s.id), ...n }; buildConfig(row);                       // validates the command template before saving
   exec('UPDATE servers SET name=?,memory=?,cmd=?,image=?,stop_cmd=?,owner_id=?,db_limit=? WHERE id=?', n.name, n.memory, n.cmd, n.image, n.stop_cmd, n.owner_id, n.db_limit, s.id);
   const lim = limitsFrom(b, s); exec('UPDATE servers SET cpu_limit=?,disk_limit=?,pids_limit=? WHERE id=?', lim.cpu_limit, lim.disk_limit, lim.pids_limit, s.id);
+  const meta = metaFrom(b, s); exec('UPDATE servers SET tags=?,join_info=?,query_type=?,idle_minutes=? WHERE id=?', meta.tags, meta.join_info, meta.query_type, meta.idle_minutes, s.id);
   await pushConfig({ ...rawServer(s.id), node: s.node }); record(c.user.id, s.id, 'changed server settings'); c.json({ ok: true });
 });
 route('DELETE', '/api/servers/:id', async (c) => {
@@ -505,6 +508,7 @@ route('DELETE', '/api/servers/:id', async (c) => {
   for (const d of all('SELECT d.*, h.host, h.port, h.admin_user, h.admin_pass FROM server_dbs d JOIN dbhosts h ON h.id=d.host_id WHERE d.server_id=?', s.id)) { try { await sqlRun(d, dbDropSql(d.db_name, d.db_user)); } catch (e) { if (c.q.get('force') !== '1') throw new HttpError(502, `could not drop database ${d.db_name}: ${e.message} (use force to ignore)`); } }
   try { await wings(s.node, 'DELETE', '/servers/' + s.id + (c.q.get('purge') === '1' ? '?purge=1' : ''), undefined, { timeout: 40000 }); }
   catch (e) { if (c.q.get('force') !== '1' && e.code !== 404) throw e; }
+  await runSftp(s.node, 'disable', s.id).catch(() => {});
   exec('DELETE FROM servers WHERE id=?', s.id); record(c.user.id, null, `deleted server ${s.name}`); c.json({ ok: true });
 });
 route('POST', '/api/servers/:id/install', async (c) => {
@@ -530,7 +534,7 @@ route('GET', '/api/servers/:id/console', async (c) => {
   c.res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no' });
   try { for await (const chunk of r.body) c.res.write(chunk); } catch {} c.res.end();
 });
-const FILE_PERM = { list: 'files.read', read: 'files.read', write: 'files.write', mkdir: 'files.write', rename: 'files.write', delete: 'files.delete' };
+const FILE_PERM = { list: 'files.read', read: 'files.read', write: 'files.write', mkdir: 'files.write', rename: 'files.write', delete: 'files.delete', search: 'files.read', trash_list: 'files.read', trash_restore: 'files.write', trash_empty: 'files.delete' };
 route('POST', '/api/servers/:id/files', async (c) => {
   const b = await c.body(); if (!FILE_PERM[b.op]) throw bad('bad op'); const s = serverFor(c, c.params.id, FILE_PERM[b.op]); const r = await wings(s.node, 'POST', `/servers/${s.id}/files`, b);
   if (['write', 'delete', 'mkdir', 'rename'].includes(b.op)) record(c.user.id, s.id, `files ${b.op}: ${String(b.path || b.from).slice(0, 120)}`); c.json(r);
@@ -665,6 +669,7 @@ async function setExpected(s, action) {
   const node = s.node || getNode(s.node_id);
   const live = await wings(node, 'GET', '/servers/' + s.id).catch(() => ({ status: 'offline' }));
   exec('UPDATE servers SET expected=? WHERE id=?', live.status === 'running' ? 'running' : 'offline', s.id);
+  if (live.status !== 'running') notify(s.owner_id, `${s.name} did not start. Check its console: a port may be in use or the start command may be wrong.`);
 }
 const crashLog = new Map();
 const alertOwner = (row, subject, text) => { notify(row.owner_id, subject); const o = one('SELECT email FROM users WHERE id=?', row.owner_id); if (o) mailLater(o.email, subject, text); };
@@ -835,6 +840,191 @@ route('POST', '/api/account/recovery/regenerate', async (c) => {
   if (!(await checkPw(String(b.password || ''), u.pass))) throw new HttpError(403, 'password is wrong');
   if (!u.totp_on) throw bad('turn on 2FA first'); const codes = makeRecoveryCodes(u.id); record(u.id, null, 'generated new recovery codes'); c.json({ codes });
 }, { sessionOnly: true });
+
+// ============================ tags, players, alerts, idle stop, bulk, catalog ============================
+function metaFrom(b, cur) {
+  let tags = cur.tags ? jparse(cur.tags, []) : [];
+  if (b.tags !== undefined) {
+    if (!Array.isArray(b.tags) || b.tags.length > 8) throw bad('tags must be a list of at most 8');
+    tags = b.tags.map((t) => String(t).trim().toLowerCase()); for (const t of tags) if (!/^[a-z0-9][a-z0-9-]{0,19}$/.test(t)) throw bad(`bad tag "${t}" (letters, digits and dashes, max 20)`);
+    tags = [...new Set(tags)];
+  }
+  const qt = b.query_type !== undefined ? String(b.query_type) : (cur.query_type || '');
+  if (!['', 'minecraft', 'source'].includes(qt)) throw bad('query type must be none, minecraft or source');
+  const idle = b.idle_minutes !== undefined ? Number(b.idle_minutes) : Number(cur.idle_minutes || 0);
+  if (!Number.isInteger(idle) || idle < 0 || idle > 10080) throw bad('idle minutes must be 0 (off) to 10080');
+  return { tags: JSON.stringify(tags), join_info: b.join_info !== undefined ? optStr(b.join_info, 200) : (cur.join_info || ''), query_type: qt, idle_minutes: idle };
+}
+
+// --- player counts (Minecraft Server List Ping and Source A2S_INFO, implemented directly on sockets)
+const dgram = require('node:dgram');
+function varint(n) { const out = []; do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; out.push(b); } while (n); return Buffer.from(out); }
+function readVarint(buf, off) { let n = 0, shift = 0, i = off; for (;;) { const b = buf[i++]; if (b === undefined) throw new Error('short'); n |= (b & 0x7f) << shift; if (!(b & 0x80)) break; shift += 7; if (shift > 35) throw new Error('bad varint'); } return { value: n, next: i }; }
+function minecraftStatus(host, port, timeout = 4000) {
+  return new Promise((res, rej) => {
+    const sock = net.connect({ host, port }); let buf = Buffer.alloc(0); const t = setTimeout(() => { sock.destroy(); rej(new Error('timeout')); }, timeout);
+    const str = (x) => { const b = Buffer.from(x, 'utf8'); return Buffer.concat([varint(b.length), b]); };
+    sock.on('connect', () => {
+      const port16 = Buffer.alloc(2); port16.writeUInt16BE(port);
+      const hs = Buffer.concat([varint(0), varint(767), str(host), port16, varint(1)]);
+      sock.write(Buffer.concat([varint(hs.length), hs, Buffer.from([1, 0])]));
+    });
+    sock.on('data', (d) => {
+      buf = Buffer.concat([buf, d]);
+      try {
+        const len = readVarint(buf, 0); if (buf.length < len.next + len.value) return;
+        const pkt = buf.subarray(len.next, len.next + len.value), id = readVarint(pkt, 0), sl = readVarint(pkt, id.next);
+        const json = JSON.parse(pkt.subarray(sl.next, sl.next + sl.value).toString('utf8'));
+        clearTimeout(t); sock.destroy(); res({ online: Number(json.players.online), max: Number(json.players.max) });
+      } catch (e) { if (!/short/.test(e.message) && !(e instanceof RangeError)) { clearTimeout(t); sock.destroy(); rej(e); } }
+    });
+    sock.on('error', (e) => { clearTimeout(t); rej(e); });
+  });
+}
+function sourceInfo(host, port, timeout = 3000) {
+  return new Promise((res, rej) => {
+    const sock = dgram.createSocket('udp4'), req = Buffer.concat([Buffer.from([0xff, 0xff, 0xff, 0xff, 0x54]), Buffer.from('Source Engine Query\0')]);
+    const done = (fn, v) => { clearTimeout(t); try { sock.close(); } catch {} fn(v); };
+    const t = setTimeout(() => done(rej, new Error('timeout')), timeout);
+    sock.on('message', (m) => {
+      if (m.length >= 9 && m[4] === 0x41) return sock.send(Buffer.concat([req, m.subarray(5, 9)]), port, host);   // challenge: answer it
+      if (m.length >= 6 && m[4] === 0x49) {
+        try {
+          let o = 6; for (let k = 0; k < 4; k++) o = m.indexOf(0, o) + 1;   // name, map, folder, game
+          o += 2; done(res, { online: m[o], max: m[o + 1] });
+        } catch (e) { done(rej, e); }
+      }
+    });
+    sock.on('error', (e) => done(rej, e));
+    sock.send(req, port, host, (e) => { if (e) done(rej, e); });
+  });
+}
+const emptySince = new Map(), alertSent = new Map();
+const IDLE_MS = CFG.idle_unit_ms || 60000;   // one 'idle minute' (shorter only in tests)
+const nodeHost = (node) => new URL(node.url).hostname;
+async function playersOf(node, s) {
+  const a = one('SELECT ip,port FROM allocations WHERE id=?', s.alloc_id); if (!a) throw new Error('no port');
+  const host = nodeHost(node); return s.query_type === 'minecraft' ? minecraftStatus(host, a.port) : sourceInfo(host, a.port);
+}
+async function queryTick() {
+  for (const row of all("SELECT * FROM servers WHERE query_type<>''")) {
+    const node = getNode(row.node_id); if (!node) continue;
+    const st = await nodeStatuses(node); const live = st && st[row.id];
+    if (!live || live.status !== 'running') { exec("UPDATE servers SET players='' WHERE id=?", row.id); emptySince.delete(row.id); continue; }
+    let online = null;
+    try { const p = await playersOf(node, row); online = p.online; exec('UPDATE servers SET players=? WHERE id=?', `${p.online}/${p.max}`, row.id); }
+    catch { exec("UPDATE servers SET players='?' WHERE id=?", row.id); }
+    if (online === null || !row.idle_minutes) { emptySince.delete(row.id); continue; }
+    if (online > 0) { emptySince.delete(row.id); continue; }
+    const since = emptySince.get(row.id) || Date.now(); emptySince.set(row.id, since);
+    if (Date.now() - since >= row.idle_minutes * IDLE_MS) {
+      await wings(node, 'POST', `/servers/${row.id}/power`, { action: 'stop' }, { timeout: 60000 }).catch(() => {});
+      exec('UPDATE servers SET expected=? WHERE id=?', 'offline', row.id); emptySince.delete(row.id);
+      record(null, row.id, `stopped after ${row.idle_minutes} minutes with no players`);
+      notify(row.owner_id, `${row.name} was stopped because nobody was online for ${row.idle_minutes} minutes.`);
+    }
+  }
+}
+// --- resource alerts (once per 6 hours per kind)
+function alertOnce(id, kind, ownerId, text) {
+  const key = id + ':' + kind, last = alertSent.get(key) || 0;
+  if (Date.now() - last < 6 * 36e5) return; alertSent.set(key, Date.now()); notify(ownerId, text);
+}
+async function resourceTick() {
+  for (const row of all('SELECT * FROM servers')) {
+    const node = getNode(row.node_id); if (!node) continue;
+    const live = await wings(node, 'GET', '/servers/' + row.id, undefined, { timeout: 4000 }).catch(() => null);
+    if (!live || live.status !== 'running') continue;
+    if (row.disk_limit && live.disk && live.disk.limit_mb) {
+      const pct = Math.round(live.disk.used_mb / live.disk.limit_mb * 100);
+      if (pct >= 90) alertOnce(row.id, 'disk', row.owner_id, `${row.name} is using ${pct}% of its disk limit (${live.disk.used_mb} of ${live.disk.limit_mb} MB).`);
+    }
+    if (row.memory && live.mem >= row.memory * 0.95) alertOnce(row.id, 'memory', row.owner_id, `${row.name} is using ${live.mem} of ${row.memory} MB of memory (95% or more).`);
+  }
+}
+setInterval(() => queryTick().catch((e) => console.error('players:', e.message)), CFG.query_interval_ms || 60000).unref();
+setInterval(() => resourceTick().catch((e) => console.error('alerts:', e.message)), CFG.alert_interval_ms || 60000).unref();
+
+// --- bulk actions (each server is checked on its own; one failure does not stop the rest)
+route('POST', '/api/servers/bulk', async (c) => {
+  const b = await c.body(); const ids = Array.isArray(b.ids) ? b.ids.slice(0, 100).map(String) : [], action = String(b.action || '');
+  if (!['start', 'stop', 'restart', 'kill', 'backup'].includes(action)) throw bad('bad action');
+  const results = [];
+  for (const id of ids) {
+    try {
+      if (action === 'backup') { const s = serverFor(c, id, 'backups.create'); await wings(s.node, 'POST', `/servers/${s.id}/backups`, { label: 'bulk' }, { timeout: 3600000 }); record(c.user.id, s.id, 'bulk backup'); }
+      else {
+        const s = serverFor(c, id, 'power.' + action);
+        if (action === 'start' || action === 'restart') await pushConfig(s);
+        await wings(s.node, 'POST', `/servers/${s.id}/power`, { action }, { timeout: 60000 }); await setExpected(s, action); record(c.user.id, s.id, `bulk ${action}`);
+      }
+      results.push({ id, ok: true });
+    } catch (e) { results.push({ id, ok: false, error: e.message }); }
+  }
+  c.json({ results });
+});
+
+// --- software catalog: Paper, Fabric and Modrinth. Versions are read from the vendors' public APIs;
+// downloads are checksummed by Wings before they are kept.
+const CAT = () => ({ paper: 'https://api.papermc.io', fabric: 'https://meta.fabricmc.net', modrinth: 'https://api.modrinth.com', ...(CFG.catalog_base || {}) });
+async function catGet(url) {
+  const r = await fetch(url, { headers: { 'User-Agent': 'Stratus-Panel/2.0' }, signal: AbortSignal.timeout(15000) });
+  if (!r.ok) throw new HttpError(502, `the software catalog answered HTTP ${r.status}`); return r.json();
+}
+route('GET', '/api/catalog/paper', async (c) => { const p = await catGet(`${CAT().paper}/v2/projects/paper`); c.json({ versions: p.versions.slice(-25).reverse() }); });
+route('GET', '/api/catalog/fabric', async (c) => {
+  const C = CAT(), [game, loader, inst] = await Promise.all([catGet(`${C.fabric}/v2/versions/game`), catGet(`${C.fabric}/v2/versions/loader`), catGet(`${C.fabric}/v2/versions/installer`)]);
+  c.json({ game: game.filter((g) => g.stable).slice(0, 25).map((g) => g.version), loader: loader[0].version, installer: inst.find((x) => x.stable).version });
+});
+route('GET', '/api/catalog/modrinth/search', async (c) => {
+  const q = optStr(c.q.get('q'), 80), kind = c.q.get('kind') === 'mod' ? 'mod' : 'plugin', loader = c.q.get('loader') || (kind === 'plugin' ? 'paper' : 'fabric'), game = optStr(c.q.get('game'), 12);
+  const facets = [[`project_type:${kind === 'plugin' ? 'plugin' : 'mod'}`], [`categories:${loader}`]]; if (game) facets.push([`versions:${game}`]);
+  const r = await catGet(`${CAT().modrinth}/v2/search?query=${encodeURIComponent(q)}&limit=12&facets=${encodeURIComponent(JSON.stringify(facets))}`);
+  c.json({ hits: r.hits.map((h) => ({ id: h.project_id, slug: h.slug, title: h.title, description: h.description, downloads: h.downloads })) });
+});
+route('GET', '/api/catalog/modrinth/versions', async (c) => {
+  const id = optStr(c.q.get('id'), 40), loader = c.q.get('loader') || 'paper', game = optStr(c.q.get('game'), 12);
+  let url = `${CAT().modrinth}/v2/project/${encodeURIComponent(id)}/version?loaders=${encodeURIComponent(JSON.stringify([loader]))}`; if (game) url += `&game_versions=${encodeURIComponent(JSON.stringify([game]))}`;
+  const vs = await catGet(url); c.json({ versions: vs.slice(0, 8).map((v) => ({ id: v.id, name: v.name, version: v.version_number, game_versions: v.game_versions })) });
+});
+route('POST', '/api/servers/:id/catalog-install', async (c) => {
+  const s = serverFor(c, c.params.id, 'files.write'), b = await c.body(), C = CAT(); let downloads;
+  if (b.kind === 'paper') {
+    const v = optStr(b.version, 12); const meta = await catGet(`${C.paper}/v2/projects/paper/versions/${encodeURIComponent(v)}`);
+    const build = meta.builds[meta.builds.length - 1]; const info = await catGet(`${C.paper}/v2/projects/paper/versions/${encodeURIComponent(v)}/builds/${build}`);
+    const file = info.downloads.application;
+    downloads = [{ url: `${C.paper}/v2/projects/paper/versions/${encodeURIComponent(v)}/builds/${build}/downloads/${file.name}`, path: 'server.jar', hash: { algo: 'sha256', value: file.sha256 } }];
+  } else if (b.kind === 'fabric') {
+    const game = optStr(b.game, 12), loader = await catGet(`${C.fabric}/v2/versions/loader`), inst = await catGet(`${C.fabric}/v2/versions/installer`);
+    // Fabric's launcher endpoint does not publish a checksum, so this file is not verified (see README).
+    downloads = [{ url: `${C.fabric}/v2/versions/loader/${encodeURIComponent(game)}/${encodeURIComponent(loader[0].version)}/${encodeURIComponent(inst.find((x) => x.stable).version)}/server/jar`, path: 'server.jar' }];
+  } else if (b.kind === 'modrinth') {
+    const v = await catGet(`${C.modrinth}/v2/version/${encodeURIComponent(optStr(b.version_id, 40))}`);
+    const f = v.files.find((x) => x.primary) || v.files[0]; if (!f || !f.hashes || !f.hashes.sha512) throw new HttpError(502, 'the catalog gave no checksum for that file');
+    const folder = b.folder === 'mods' ? 'mods' : 'plugins'; const safe = path.basename(f.filename).replace(/[^A-Za-z0-9._-]/g, '_');
+    downloads = [{ url: f.url, path: `${folder}/${safe}`, hash: { algo: 'sha512', value: f.hashes.sha512 } }];
+  } else throw bad('kind must be paper, fabric or modrinth');
+  await wings(s.node, 'POST', `/servers/${s.id}/install`, { downloads }, { timeout: 1800000 });
+  record(c.user.id, s.id, `installed ${b.kind} ${b.version || b.version_id || ''}`.trim()); c.json({ ok: true, files: downloads.map((d) => d.path) });
+});
+
+// ============================ SFTP (OpenSSH) ============================
+// All privileged work happens in stratus-sftp-helper, run through sudo with fixed arguments.
+// The password goes to the helper on stdin and is shown to the user once; the panel does not store it.
+// SFTP actions run on the server's own node: Wings asks its root helper. The password travels to that node in the request
+// (use HTTPS for remote nodes, see README).
+const runSftp = (node, action, id, password) => wings(node, 'POST', `/servers/${id}/sftp`, { action, password }, { timeout: 60000 });
+const sftpHost = (node) => CFG.sftp_host || new URL(node.url).hostname;
+route('POST', '/api/servers/:id/sftp', async (c) => {
+  const s = serverFor(c, c.params.id, 'sftp.access');
+  const password = crypto.randomBytes(18).toString('base64url');   // 24 characters, no spaces or colons
+  await runSftp(s.node, 'enable', s.id); await runSftp(s.node, 'setpass', s.id, password);
+  record(c.user.id, s.id, 'created or reset the SFTP login'); c.json({ username: 'sf' + s.id, password, host: sftpHost(s.node), port: CFG.sftp_port || 22 });
+});
+route('DELETE', '/api/servers/:id/sftp', async (c) => {
+  const s = serverFor(c, c.params.id, 'sftp.access'); await runSftp(s.node, 'disable', s.id);
+  record(c.user.id, s.id, 'turned off SFTP login'); c.json({ ok: true });
+});
 
 // --- activity
 route('GET', '/api/activity', (c) => {

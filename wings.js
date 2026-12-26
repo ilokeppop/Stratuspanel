@@ -7,7 +7,7 @@ const http = require('node:http'), https = require('node:https'), fs = require('
 const os = require('node:os'), crypto = require('node:crypto'), net = require('node:net'), dns = require('node:dns');
 const { spawn, execFile } = require('node:child_process');
 
-const VERSION = '2.0.0';
+const VERSION = '2.3.0';
 const CFG = JSON.parse(fs.readFileSync(process.env.WINGS_CONFIG || '/etc/wings/config.json', 'utf8'));
 const TOKEN = Buffer.from(CFG.token);
 const ROOT = path.join(CFG.data_dir || '/var/lib/wings', 'servers');
@@ -46,7 +46,8 @@ class Srv {
     fs.mkdirSync(this.data, { recursive: true });
   }
   get running() { return !!this.proc; }
-  get dockerMode() { return DOCKER && !!this.cfg.image; }
+  get containerImage() { return this.cfg.image || CFG.default_image || ''; }
+  get dockerMode() { return DOCKER && !!this.containerImage; }
   get container() { return 'stratus-' + this.id; }
   loadCfg() { try { this.cfg = JSON.parse(fs.readFileSync(path.join(this.dir, 'config.json'), 'utf8')); } catch { this.cfg = {}; } }
   saveCfg(c) {
@@ -70,6 +71,7 @@ class Srv {
   async start() {
     if (this.running) return;
     if (!this.cfg.cmd) return this.say('[wings] no start command configured');
+    if (CFG.require_container && !this.dockerMode) return this.say('[wings] not started: this node runs servers in containers so memory, CPU and process limits are enforced. Give the server a Docker image (eggs include one), or set default_image in the Wings config.');
     const argv = splitArgs(this.cfg.cmd), env = this.cfg.env || {}, ports = this.cfg.ports || [];
     if (!this.dockerMode) for (const pt of ports) if (!(await portFree(pt))) return this.say(`[wings] port ${pt.port} is already in use on this machine; not starting`);
     let p;
@@ -77,8 +79,8 @@ class Srv {
       if (this.dockerMode) {
         await run('docker', ['rm', '-f', this.container]);
         const pub = ports.flatMap((pt) => { const ip = pt.ip === '0.0.0.0' ? '' : (pt.ip.includes(':') ? `[${pt.ip}]:` : pt.ip + ':'); return ['-p', `${ip}${pt.port}:${pt.port}/tcp`, '-p', `${ip}${pt.port}:${pt.port}/udp`]; });
-        p = spawn('docker', ['run', '-i', '--rm', '--name', this.container, '-m', this.cfg.memory + 'm', ...(this.cfg.cpu ? ['--cpus', String(this.cfg.cpu / 100)] : []), ...(this.cfg.pids ? ['--pids-limit', String(this.cfg.pids)] : []), '-v', this.data + ':/data', '-w', '/data',
-          ...Object.entries(env).flatMap(([k, v]) => ['-e', `${k}=${v}`]), ...pub, this.cfg.image, ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
+        p = spawn('docker', ['run', '-i', '--rm', '--name', this.container, '-m', this.cfg.memory + 'm', '--memory-swap', this.cfg.memory + 'm', '--security-opt', 'no-new-privileges', '--user', `${process.getuid()}:${process.getgid()}`, ...(this.cfg.cpu ? ['--cpus', String(this.cfg.cpu / 100)] : []), ...(this.cfg.pids ? ['--pids-limit', String(this.cfg.pids)] : []), '-v', this.data + ':/data', '-w', '/data',
+          ...Object.entries(env).flatMap(([k, v]) => ['-e', `${k}=${v}`]), ...pub, this.containerImage, ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
       } else {
         p = spawn(argv[0], argv.slice(1), { cwd: this.data, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
           env: { PATH: process.env.PATH, HOME: this.data, LANG: 'C.UTF-8', TERM: 'xterm', ...env } });
@@ -127,6 +129,14 @@ class Srv {
     try { this.proc.stdin.write(text + '\n'); this.say('> ' + text); return true; } catch { return false; }
   }
 
+  // ---- trash: deleted items are kept for 7 days under <server>/trash
+  trashDir() { return path.join(this.dir, 'trash'); }
+  trashItems() {
+    const out = []; let names = []; try { names = fs.readdirSync(this.trashDir()); } catch { return out; }
+    for (const n of names) { if (!TRASH_ID.test(n)) continue; try { const m = JSON.parse(fs.readFileSync(path.join(this.trashDir(), n, 'meta.json'), 'utf8')); out.push({ id: n, rel: m.rel, name: m.name, dir: !!m.dir, deleted: m.deleted }); } catch {} }
+    return out.sort((a, b) => b.deleted - a.deleted);
+  }
+  trashPurge(maxAgeMs) { for (const it of this.trashItems()) if (Date.now() - it.deleted > maxAgeMs) fs.rmSync(path.join(this.trashDir(), it.id), { recursive: true, force: true }); }
   // ---- limits: disk (MB) and processes; CPU needs Docker (see README)
   dirBytes(root, cap) {
     let total = 0; const stack = [root];
@@ -142,10 +152,10 @@ class Srv {
     }
     return total;
   }
-  roomLeft() { if (!this.cfg.disk) return Infinity; const lim = this.cfg.disk * 1048576; return Math.max(0, lim - this.dirBytes(this.data, lim)); }
+  roomLeft() { if (!this.cfg.disk) return Infinity; const lim = this.cfg.disk * 1048576; return Math.max(0, lim - this.dirBytes(this.dir, lim)); }
   diskInfo() {
     this._dc ||= { at: 0, v: null };
-    if (Date.now() - this._dc.at > 20000) { const used = this.dirBytes(this.data, Infinity); this._dc = { at: Date.now(), v: { used_mb: Math.round(used / 1048576 * 10) / 10, limit_mb: this.cfg.disk || 0 } }; }
+    if (Date.now() - this._dc.at > 5000) { const used = this.dirBytes(this.dir, Infinity); this._dc = { at: Date.now(), v: { used_mb: Math.round(used / 1048576 * 10) / 10, limit_mb: this.cfg.disk || 0 } }; }
     return { used_mb: this._dc.v.used_mb, limit_mb: this.cfg.disk || 0 };   // limit is read live, usage is cached
   }
   // jail: resolve through symlinks and make sure the result stays inside data/
@@ -169,7 +179,7 @@ function isPrivateIp(ip) {
   const l = ip.toLowerCase(); return l === '::1' || l === '::' || l.startsWith('fc') || l.startsWith('fd') || l.startsWith('fe8') || l.startsWith('fe9') || l.startsWith('fea') || l.startsWith('feb');
 }
 // https-only downloader that refuses private/loopback targets (checked at connect time, so DNS tricks do not help)
-function download(urlStr, dest, hops = 0) {
+function download(urlStr, dest, hops = 0, expect = null) {
   return new Promise((resolve, reject) => {
     let u; try { u = new URL(urlStr); } catch { return reject(httpErr(400, 'bad download url')); }
     if (u.protocol !== 'https:') return reject(httpErr(400, 'only https downloads are allowed'));
@@ -179,17 +189,41 @@ function download(urlStr, dest, hops = 0) {
       cb(null, addr, fam);
     });
     const req = https.get(u, { lookup, headers: { 'User-Agent': 'Stratus-Wings/' + VERSION }, timeout: 30000 }, (r) => {
-      if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) { r.resume(); if (hops >= 5) return reject(httpErr(400, 'too many redirects')); return resolve(download(new URL(r.headers.location, u).href, dest, hops + 1)); }
+      if (r.statusCode >= 300 && r.statusCode < 400 && r.headers.location) { r.resume(); if (hops >= 5) return reject(httpErr(400, 'too many redirects')); return resolve(download(new URL(r.headers.location, u).href, dest, hops + 1, expect)); }
       if (r.statusCode !== 200) { r.resume(); return reject(httpErr(502, `download failed: HTTP ${r.statusCode}`)); }
-      let n = 0; const out = fs.createWriteStream(dest + '.part');
+      let n = 0; const out = fs.createWriteStream(dest + '.part'); const hash = expect ? crypto.createHash(expect.algo) : null;
       const fail = (e) => { out.destroy(); fs.rm(dest + '.part', { force: true }, () => {}); reject(e); };
-      r.on('data', (c) => { n += c.length; if (n > MAX_DL) { r.destroy(); fail(httpErr(413, 'download too large')); } });
+      r.on('data', (c) => { n += c.length; if (hash) hash.update(c); if (n > MAX_DL) { r.destroy(); fail(httpErr(413, 'download too large')); } });
       r.on('error', () => fail(httpErr(502, 'download interrupted'))); out.on('error', () => fail(httpErr(500, 'write failed')));
-      out.on('finish', () => { fs.renameSync(dest + '.part', dest); resolve(n); }); r.pipe(out);
+      out.on('finish', () => { if (hash && hash.digest('hex') !== expect.value) { fs.rmSync(dest + '.part', { force: true }); return reject(httpErr(502, 'downloaded file failed its checksum and was discarded')); } fs.renameSync(dest + '.part', dest); resolve(n); }); r.pipe(out);
     });
     req.on('timeout', () => req.destroy(new Error('timeout'))); req.on('error', (e) => reject(httpErr(502, 'download failed: ' + e.message)));
   });
 }
+const TRASH_ID = /^[0-9]+-[0-9a-f]{8}$/;
+// ---- SFTP (OpenSSH) on this node: the root helper does the work; Wings only asks it, through sudo
+async function sftpAction(action, id, password) {
+  if (!['enable', 'setpass', 'disable', 'reown'].includes(action)) throw httpErr(400, 'bad sftp action');
+  if (!ID_RE.test(id)) throw httpErr(400, 'bad server id');
+  if (action === 'setpass' && (typeof password !== 'string' || password.length < 12 || password.length > 200 || /[\r\n:]/.test(password))) throw httpErr(400, 'bad password');
+  const helper = CFG.sftp_helper || '/usr/local/sbin/stratus-sftp-helper';
+  if (!fs.existsSync(helper)) throw httpErr(501, 'SFTP is not set up on this node (run the installer with SFTP enabled)');
+  const direct = CFG.sftp_sudo === false;
+  await new Promise((res, rej) => {
+    const p = spawn(direct ? helper : 'sudo', direct ? [action, id] : ['-n', helper, action, id], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let err = ''; p.stderr.on('data', (d) => { err += d; });
+    p.on('error', () => rej(httpErr(500, 'could not run the SFTP helper')));
+    p.on('close', (code) => (code === 0 ? res() : rej(httpErr(500, 'SFTP: ' + (err.trim().split('\n').pop() || 'the helper failed')))));
+    p.stdin.on('error', () => {});
+    p.stdin.end(action === 'setpass' ? password + '\n' : '');
+  });
+  return { ok: true };
+}
+// ownership: every node hands SFTP-created files back to the wings user every few minutes
+setInterval(async () => {
+  for (const s of servers.values()) await sftpAction('reown', s.id).catch(() => {});
+}, CFG.reown_interval_ms || 300000).unref();
+
 const httpErr = (code, message) => Object.assign(new Error(message), { code });
 function getSrv(id, create) {
   if (!ID_RE.test(id)) return null;
@@ -258,8 +292,38 @@ function filesOp(s, b) {
   }
   if (op === 'mkdir') { const { full } = s.safe(b.path, false); fs.mkdirSync(full, { recursive: true }); return { ok: true }; }
   if (op === 'delete') {
-    const { full, base } = s.safe(b.path); if (full === base) throw httpErr(400, 'cannot delete the server root');
-    fs.rmSync(full, { recursive: true, force: true }); return { ok: true };
+    const { full, base, rel } = s.safe(b.path); if (full === base) throw httpErr(400, 'cannot delete the server root');
+    const id = Date.now() + '-' + crypto.randomBytes(4).toString('hex'), dest = path.join(s.trashDir(), id);
+    fs.mkdirSync(dest, { recursive: true }); fs.renameSync(full, path.join(dest, 'item'));
+    fs.writeFileSync(path.join(dest, 'meta.json'), JSON.stringify({ rel, name: path.basename(full), dir: fs.statSync(path.join(dest, 'item')).isDirectory(), deleted: Date.now() }));
+    return { ok: true, trashed: id };
+  }
+  if (op === 'trash_list') return { items: s.trashItems() };
+  if (op === 'trash_restore') {
+    const id = String(b.id || ''); if (!TRASH_ID.test(id)) throw httpErr(400, 'bad id');
+    const it = s.trashItems().find((x) => x.id === id); if (!it) throw httpErr(404, 'not in the trash any more');
+    const t = s.safe(it.rel, false); if (fs.existsSync(t.full)) throw httpErr(409, 'something with that name is already there; rename or move it first');
+    fs.mkdirSync(path.dirname(t.full), { recursive: true }); fs.renameSync(path.join(s.trashDir(), id, 'item'), t.full);
+    fs.rmSync(path.join(s.trashDir(), id), { recursive: true, force: true }); return { ok: true };
+  }
+  if (op === 'trash_empty') {
+    if (b.id) { if (!TRASH_ID.test(String(b.id))) throw httpErr(400, 'bad id'); fs.rmSync(path.join(s.trashDir(), String(b.id)), { recursive: true, force: true }); }
+    else fs.rmSync(s.trashDir(), { recursive: true, force: true });
+    return { ok: true };
+  }
+  if (op === 'search') {
+    const q = String(b.query || '').toLowerCase().slice(0, 100); if (!q) throw httpErr(400, 'query required');
+    const base = fs.realpathSync(s.data), out = [];
+    const walk = (d, depth) => {
+      if (depth > 8) return; let ents; try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+      for (const e of ents) {
+        if (out.length >= 200) return; if (e.isSymbolicLink()) continue;
+        const fp = path.join(d, e.name);
+        if (e.name.toLowerCase().includes(q)) out.push({ rel: path.relative(base, fp).split(path.sep).join('/'), dir: e.isDirectory() });
+        if (e.isDirectory()) walk(fp, depth + 1);
+      }
+    };
+    walk(base, 0); return { results: out };
   }
   if (op === 'rename') {
     const a = s.safe(b.from), t = s.safe(b.to, false); if (a.full === a.base) throw httpErr(400, 'cannot move the server root');
@@ -328,6 +392,7 @@ async function handle(req, res) {
     load: os.loadavg()[0], cpus: os.cpus().length, memTotal: Math.floor(os.totalmem() / 1048576), memFree: Math.floor(os.freemem() / 1048576), servers: servers.size, docker: DOCKER });
   if (p[0] !== 'servers') return send(res, { error: 'not found' }, 404);
   if (p.length === 1 && m === 'GET') return send(res, { servers: [...servers.values()].map((s) => ({ id: s.id, ...s.status() })) });
+  if (p.length === 3 && p[2] === 'sftp' && m === 'POST') { const b = await readJson(req); return send(res, await sftpAction(String(b.action || ''), p[1], b.password)); }   // works even after the server is gone
   const s = getSrv(p[1], m === 'POST' && p.length === 2);
   if (!s) return send(res, { error: 'unknown server' }, 404);
   const sub = p[2];
@@ -356,7 +421,8 @@ async function handle(req, res) {
       let host; try { host = new URL(String(d.url)).host; } catch { throw httpErr(400, 'bad download url'); }
       const t = s.safe(String(d.path || ''), false); if (!d.path || t.full === t.base) throw httpErr(400, 'bad download path');
       fs.mkdirSync(path.dirname(t.full), { recursive: true }); s.say(`[wings] downloading from ${host} -> ${t.rel}`);
-      try { const n = await download(String(d.url), t.full); s.say(`[wings] downloaded ${t.rel} (${n} bytes)`); }
+      const expect = d.hash && ['sha256', 'sha512'].includes(d.hash.algo) ? { algo: d.hash.algo, value: String(d.hash.value || '').toLowerCase() } : null;
+      try { const n = await download(String(d.url), t.full, 0, expect); s.say(`[wings] downloaded ${t.rel} (${n} bytes)`); }
       catch (e) { s.say('[wings] download failed: ' + e.message); throw e; }
     }
     return send(res, { ok: true });
@@ -376,6 +442,7 @@ async function handle(req, res) {
     if (r.err) throw httpErr(500, 'extract failed: ' + r.stderr.slice(0, 200));
     return send(res, { ok: true });
   }
+  if (sub === 'sftp' && m === 'POST') { const b = await readJson(req); return send(res, await sftpAction(String(b.action || ''), s.id, b.password)); }
   if (sub === 'files' && m === 'POST') return send(res, filesOp(s, await readJson(req)));
   if (sub === 'upload' && m === 'PUT') {
     const name = String(q.get('name') || '').replace(/[\\/]/g, ''); if (!name || name === '.' || name === '..') throw httpErr(400, 'bad file name');
@@ -415,10 +482,11 @@ async function watchDisk() {
   for (const s of servers.values()) {
     if (!s.running || !s.cfg.disk) continue;
     const limit = s.cfg.disk * 1048576;
-    if (s.dirBytes(s.data, limit) > limit) { s.say(`[wings] disk limit exceeded (${s.cfg.disk} MB); stopping the server`); await s.stop(); }
+    if (s.dirBytes(s.dir, limit) > limit) { s.say(`[wings] disk limit exceeded (${s.cfg.disk} MB); stopping the server`); await s.stop(); }
   }
 }
 setInterval(() => watchDisk().catch(() => {}), CFG.watch_interval_ms || 30000).unref();
+setInterval(() => { for (const s of servers.values()) { try { s.trashPurge(7 * 864e5); } catch {} } }, CFG.trash_check_ms || 3600000).unref();
 const onRequest = (req, res) => handle(req, res).catch((e) => { if (!res.headersSent) send(res, { error: e.message || 'error' }, e.code >= 400 && e.code < 600 ? e.code : (e.code === 'ENOENT' ? 404 : 500)); else res.end(); });
 
 for (const id of fs.readdirSync(ROOT)) if (ID_RE.test(id) && fs.statSync(path.join(ROOT, id)).isDirectory()) getSrv(id, true).loadCfg();

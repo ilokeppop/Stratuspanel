@@ -1,0 +1,1 @@
+stratus ALL=(root) NOPASSWD: /usr/local/sbin/stratus-sftp-helper enable *, /usr/local/sbin/stratus-sftp-helper setpass *, /usr/local/sbin/stratus-sftp-helper disable *

@@ -8,7 +8,7 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NODE_MAJOR=22
 
-STRATUS_VERSION="2.0.0"
+STRATUS_VERSION="2.3.0"
 LOG="${STRATUS_LOG:-/var/log/stratus-install.log}"
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   C_RST=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'; C_RED=$'\033[31m'; C_GRN=$'\033[32m'
@@ -37,7 +37,31 @@ ART
   printf '  %sGame server panel + node daemon%s   %sv%s%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$STRATUS_VERSION" "$C_RST"
   printf '  %s─────────────────────────────────────────────────────────────%s\n\n' "$C_DIM" "$C_RST"
 }
-section() { printf '\n  %s%s %s%s\n' "$C_VIO$C_BOLD" "▌" "$1" "$C_RST"; }
+section() {
+  local icon="▌" line="────────────────────────────────────────────────────────────"
+  case "$1" in
+    *Check*|*check*) icon="🔍";; *Depend*|*Install*|*install*) icon="📦";; *Docker*) icon="🐳";; *Node*) icon="⬢";;
+    *Panel*|*panel*) icon="🛰 ";; *Wings*|*wings*) icon="🌬 ";; *Summary*) icon="📋";; *) icon="✦ ";;
+  esac
+  [ "$SYM_OK" = "+" ] && icon=">"
+  printf '\n  %s%s  %s%s\n' "$C_VIO$C_BOLD" "$icon" "$1" "$C_RST"
+  printf '  %s%s%s\n' "$C_DIM" "${line:0:$(( ${#1} + 4 ))}" "$C_RST"
+}
+progress_bar() {   # progress_bar CURRENT TOTAL LABEL
+  local cur=$1 tot=$2 label="$3" w=30 filled i bar=""
+  filled=$(( cur * w / tot )); for ((i=0;i<w;i++)); do if [ "$i" -lt "$filled" ]; then bar+="█"; else bar+="░"; fi; done
+  [ "$SYM_OK" = "+" ] && bar="${bar//█/#}" && bar="${bar//░/.}"
+  printf '  %s[%s]%s %3d%%  %s\n' "$C_CYN" "$bar" "$C_RST" $(( cur * 100 / tot )) "$label"
+}
+box_line() { printf '  %s│%s %-56s %s│%s\n' "$C_DIM" "$C_RST" "$1" "$C_DIM" "$C_RST"; }
+summary_box() {   # summary_box "Title" line1 line2 ...
+  local title="$1"; shift
+  printf '\n  %s╭────────────────────────────────────────────────────────────╮%s\n' "$C_CYN" "$C_RST"
+  printf '  %s│%s  %s%-58s%s%s│%s\n' "$C_CYN" "$C_RST" "$C_BOLD" "$title" "$C_RST" "$C_CYN" "$C_RST"
+  printf '  %s├────────────────────────────────────────────────────────────┤%s\n' "$C_CYN" "$C_RST"
+  local l; for l in "$@"; do printf '  %s│%s  %-58s%s│%s\n' "$C_CYN" "$C_RST" "$l" "$C_CYN" "$C_RST"; done
+  printf '  %s╰────────────────────────────────────────────────────────────╯%s\n' "$C_CYN" "$C_RST"
+}
 # step "message" command args...  -> spinner while it runs, output goes to the log
 step() {
   local msg="$1"; shift; local rc i=0 frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'; [ "$SYM_OK" = "+" ] && frames='|/-\'
@@ -55,10 +79,11 @@ step() {
   if [ "$rc" -eq 0 ]; then printf '\r  %s%s%s %s\033[K\n' "$C_GRN" "$SYM_OK" "$C_RST" "$msg"
   else printf '\r  %s%s%s %s\033[K\n' "$C_RED" "$SYM_ERR" "$C_RST" "$msg"; echo "    ${C_DIM}last lines of $LOG:${C_RST}" >&2; tail -n +$((from + 1)) "$LOG" | tail -n 8 | sed 's/^/    | /' >&2; exit 1; fi
 }
-ask() { local __v="$1" __q="$2" __d="${3-}" __a; if [ -n "$__d" ]; then read -r -p "$__q [$__d]: " __a || true; __a="${__a:-$__d}"; else read -r -p "$__q: " __a || true; fi; printf -v "$__v" '%s' "$__a"; }
-ask_yn() { local __a; read -r -p "$1 [$2]: " __a || true; __a="${__a:-$2}"; [[ "$__a" =~ ^[Yy] ]]; }
+ask() { local __v="$1" __q="$2" __d="${3-}" __a; if [ "${YES:-0}" = 1 ]; then printf -v "$__v" '%s' "$__d"; return; fi; if [ -n "$__d" ]; then read -r -p "$__q [$__d]: " __a || true; __a="${__a:-$__d}"; else read -r -p "$__q: " __a || true; fi; printf -v "$__v" '%s' "$__a"; }
+ask_yn() { local __a; if [ "${YES:-0}" = 1 ]; then [[ "$2" =~ ^[Yy] ]]; return; fi; read -r -p "$1 [$2]: " __a || true; __a="${__a:-$2}"; [[ "$__a" =~ ^[Yy] ]]; }
 ask_secret() {
   local __v="$1" __q="$2" __a __b
+  if [ "${YES:-0}" = 1 ]; then local __p="${STRATUS_ADMIN_PASS-}"; [ "${#__p}" -ge 8 ] || die "Unattended install needs STRATUS_ADMIN_PASS set to a password of 8+ characters."; printf -v "$__v" '%s' "$__p"; return; fi
   while true; do
     read -r -s -p "$__q: " __a || die "No input received (is stdin closed?). Run the installer in a terminal."; echo
     [ "${#__a}" -ge 8 ] || { c_err "At least 8 characters, please."; continue; }
@@ -78,6 +103,7 @@ Stratus $STRATUS_VERSION installer
 
   sudo bash install.sh              interactive install (panel, Wings, or both)
   sudo bash install.sh --update     replace the code with this folder's copy, keep all data
+  sudo bash install.sh --yes        unattended install with defaults (set STRATUS_ADMIN_PASS first)
   bash install.sh --version         print the version
   bash install.sh --help            show this help
 
@@ -87,6 +113,7 @@ USAGE
 }
 case "${1-}" in
   -h|--help) usage; exit 0 ;;
+  -y|--yes|--update) ;;
   -V|--version) echo "Stratus $STRATUS_VERSION"; exit 0 ;;
 esac
 [ "$(id -u)" -eq 0 ] || die "Run this installer as root: sudo bash install.sh"
@@ -126,6 +153,75 @@ install_docker() {   # installs Docker Engine if missing, enables it at boot, st
   docker info >/dev/null 2>&1 || die "Docker is installed but the daemon does not respond. See: journalctl -u docker -n 50"
   c_ok "Docker is running and enabled at boot ($(docker --version))."
 }
+preflight() {
+  section "Checking this machine"
+  local fails=0 warns=0 mem disk arch
+  row() { printf '  %s%s%s %-30s %s\n' "$1" "$2" "$C_RST" "$3" "$4"; }
+  ok_row()   { row "$C_GRN" "$SYM_OK" "$1" "$2"; }
+  warn_row() { warns=$((warns+1)); row "$C_YEL" "$SYM_WARN" "$1" "$2"; }
+  fail_row() { fails=$((fails+1)); row "$C_RED" "$SYM_ERR" "$1" "$2"; }
+  if command -v systemctl >/dev/null; then ok_row "systemd" "running"; else fail_row "systemd" "required, not found"; fi
+  arch="$(uname -m)"; case "$arch" in x86_64|aarch64|arm64) ok_row "CPU" "$arch";; *) warn_row "CPU" "$arch (not tested)";; esac
+  mem="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)"; mem="${mem:-0}"
+  if [ "$mem" -ge 1800 ]; then ok_row "Memory" "${mem} MB"; elif [ "$mem" -ge 900 ]; then warn_row "Memory" "${mem} MB (2 GB recommended)"; else fail_row "Memory" "${mem} MB (at least 1 GB needed)"; fi
+  disk="$(df -Pm / 2>/dev/null | awk 'NR==2 {print $4}')"; disk="${disk:-0}"
+  if [ "$disk" -ge 5120 ]; then ok_row "Free disk on /" "${disk} MB"; elif [ "$disk" -ge 2048 ]; then warn_row "Free disk on /" "${disk} MB (5 GB recommended)"; else fail_row "Free disk on /" "${disk} MB (at least 2 GB needed)"; fi
+  if curl -fsS -o /dev/null --max-time 8 https://nodejs.org/dist/ 2>/dev/null; then ok_row "Internet (Node.js)" "reachable"; else fail_row "Internet (Node.js)" "cannot reach nodejs.org"; fi
+  if [ "$DO_WINGS" = 1 ] && ! command -v docker >/dev/null; then
+    if curl -fsS -o /dev/null --max-time 8 https://get.docker.com 2>/dev/null; then ok_row "Internet (Docker)" "reachable"; else fail_row "Internet (Docker)" "cannot reach get.docker.com"; fi
+  fi
+  port_busy() { (exec 3<>/dev/tcp/127.0.0.1/"$1") 2>/dev/null; }
+  if [ "$DO_PANEL" = 1 ]; then
+    if port_busy "$PANEL_PORT" 2>/dev/null && [ -z "$DOMAIN" ]; then warn_row "Panel port $PANEL_PORT" "already in use"; else ok_row "Panel port ${PANEL_PORT:-8080}" "free"; fi
+    [ -f /etc/systemd/system/stratus-panel.service ] && warn_row "Existing panel" "found; use --update to keep data"
+  fi
+  if [ "$DO_WINGS" = 1 ]; then
+    if port_busy "$WINGS_PORT" 2>/dev/null; then warn_row "Wings port $WINGS_PORT" "already in use"; else ok_row "Wings port $WINGS_PORT" "free"; fi
+    [ -f /etc/systemd/system/wings.service ] && warn_row "Existing Wings" "found; use --update to keep data"
+  fi
+  if [ "$fails" -gt 0 ]; then die "$fails check(s) failed. Fix them and run the installer again."; fi
+  [ "$warns" -gt 0 ] && c_info "$warns warning(s) above. The install continues."
+  return 0
+}
+# verify_requirements: every tool Stratus needs, after the automatic installs
+verify_requirements() {
+  section "Checking installed requirements"
+  local miss=0 t
+  for t in curl tar openssl node; do
+    if command -v "$t" >/dev/null; then ok_row_v "$t" "$("$t" --version 2>/dev/null | head -n1 | cut -c1-40)"; else printf '  %s%s%s %s missing\n' "$C_RED" "$SYM_ERR" "$C_RST" "$t"; miss=1; fi
+  done
+  if [ "$DO_WINGS" = 1 ]; then
+    if command -v docker >/dev/null && docker info >/dev/null 2>&1; then ok_row_v docker "$(docker --version | cut -c1-50)"; else printf '  %s%s%s docker is missing or not answering\n' "$C_RED" "$SYM_ERR" "$C_RST"; miss=1; fi
+  fi
+  for t in dig ss; do command -v "$t" >/dev/null && ok_row_v "$t" "present (optional)" || c_info "$t not installed (optional; some checks are skipped)"; done
+  [ "$miss" = 0 ] || die "Some requirements are missing (see above)."
+}
+ok_row_v() { printf '  %s%s%s %-10s %s\n' "$C_GRN" "$SYM_OK" "$C_RST" "$1" "$2"; }
+
+install_sftp() {   # OpenSSH-based SFTP for servers on this machine (needs the panel and Wings here)
+  if command -v apt-get >/dev/null; then export DEBIAN_FRONTEND=noninteractive; apt-get install -y openssh-server sudo
+  elif command -v dnf >/dev/null || command -v yum >/dev/null; then $(command -v dnf || command -v yum) install -y openssh-server sudo
+  elif command -v pacman >/dev/null; then pacman -Sy --noconfirm --needed openssh sudo
+  else die "Install OpenSSH server and sudo yourself, then run the installer again."; fi
+  getent group stratus-sftp >/dev/null || groupadd --system stratus-sftp
+  install -d -m 755 -o root -g root /srv/stratus /srv/stratus/jail
+  install -m 755 -o root -g root "$SRC/sftp/stratus-sftp-helper" /usr/local/sbin/stratus-sftp-helper
+  install -d -m 755 /etc/stratus
+  printf 'DATA_ROOT=%s\nJAIL=/srv/stratus/jail\nFSTAB=/etc/fstab\nWINGS_USER=wings\nWINGS_GROUP=wings\nSFTP_GROUP=stratus-sftp\n' "$WINGS_DATA/servers" > /etc/stratus/sftp.conf
+  chmod 644 /etc/stratus/sftp.conf
+  local tmp; tmp="$(mktemp)"; printf 'wings ALL=(root) NOPASSWD: /usr/local/sbin/stratus-sftp-helper enable *, /usr/local/sbin/stratus-sftp-helper setpass *, /usr/local/sbin/stratus-sftp-helper disable *, /usr/local/sbin/stratus-sftp-helper reown *\n' > "$tmp"
+  visudo -cf "$tmp" >/dev/null || die "generated sudo rule is invalid (not installed)"
+  install -m 440 -o root -g root "$tmp" /etc/sudoers.d/stratus; rm -f "$tmp"
+  install -d -m 755 /etc/ssh/sshd_config.d
+  install -m 644 -o root -g root "$SRC/sftp/sshd-stratus.conf" /etc/ssh/sshd_config.d/99-stratus-sftp.conf
+  if ! grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config 2>/dev/null; then
+    { echo 'Include /etc/ssh/sshd_config.d/*.conf'; cat /etc/ssh/sshd_config; } > /etc/ssh/sshd_config.new && mv /etc/ssh/sshd_config.new /etc/ssh/sshd_config
+  fi
+  if ! sshd -t 2>/dev/null; then rm -f /etc/ssh/sshd_config.d/99-stratus-sftp.conf; die "sshd rejected the SFTP settings; the drop-in was removed. Check: sshd -t"; fi
+  systemctl enable --now ssh >/dev/null 2>&1 || systemctl enable --now sshd >/dev/null 2>&1 || die "could not start the SSH server"
+  systemctl reload ssh >/dev/null 2>&1 || systemctl reload sshd >/dev/null 2>&1 || true
+}
+
 node_ok() { command -v node >/dev/null && node -e 'const[a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=5)?0:1)'; }
 install_node() {
   node_ok && return 0
@@ -195,7 +291,8 @@ open_firewall() {
 }
 
 # ------------------------------------------------------------------ update mode
-if [ "${1-}" = "--update" ]; then
+YES=0; UPDATE=0; for __arg in "$@"; do case "$__arg" in -y|--yes) YES=1;; --update) UPDATE=1;; esac; done
+if [ "$UPDATE" = 1 ]; then
   c_info "Updating code (data is kept)..."
   if [ -f /etc/systemd/system/stratus-panel.service ]; then
     PD="$(sed -n 's|^ExecStart=.* \(.*\)/server.js|\1|p' /etc/systemd/system/stratus-panel.service)"; [ -d "$PD" ] || die "Cannot find the installed panel."
@@ -256,6 +353,10 @@ if [ "$DO_PANEL" = 1 ]; then
   ask DB_CHOICE "Choose 1, 2 or 3" "3"; [[ "$DB_CHOICE" =~ ^[123]$ ]] || die "Invalid choice."
   if [ "$DB_CHOICE" = 1 ] && ! command -v apt-get >/dev/null && ! command -v dnf >/dev/null && ! command -v yum >/dev/null; then die "Automatic MariaDB server setup works on Debian/Ubuntu and Fedora/RHEL. Choose 2 or 3 here."; fi
 fi
+SFTP=0
+if [ "$DO_WINGS" = 1 ]; then
+  if ask_yn "Enable SFTP file access for servers on this node (OpenSSH; FileZilla and WinSCP)?" "y"; then SFTP=1; fi
+fi
 if [ "$DO_WINGS" = 1 ]; then
   echo; c_info "== Wings settings =="
   ask WINGS_DIR  "Install directory"      "/opt/wings";      check_path "Install directory" "$WINGS_DIR"
@@ -277,20 +378,23 @@ if [ "$DO_PANEL" = 1 ] && [ "$DO_WINGS" = 1 ]; then
   [ "$WINGS_HOST" = "0.0.0.0" ] && NODE_URL="http://127.0.0.1:$WINGS_PORT" || NODE_URL="http://$WINGS_HOST:$WINGS_PORT"
 fi
 
+preflight
 echo; c_info "Summary"
 [ "$DO_PANEL" = 1 ] && echo "  Panel: $PANEL_DIR (data $PANEL_DATA) admin=$ADMIN_USER  $([ -n "$DOMAIN" ] && echo "https://$DOMAIN via Caddy + Let's Encrypt$([ "$LE_STAGING" = 1 ] && echo ' (STAGING)')" || echo "http://$PANEL_HOST:$PANEL_PORT")"
 [ "$DO_PANEL" = 1 ] && echo "  Databases: $([ "$DB_CHOICE" = 1 ] && echo 'install MariaDB here' || { [ "$DB_CHOICE" = 2 ] && echo 'MariaDB client only' || echo 'skipped'; })"
+[ "$SFTP" = 1 ] && echo "  SFTP: OpenSSH on this node (per-server logins created from the Files tab)"
 [ "$DO_WINGS" = 1 ] && echo "  Wings: $WINGS_DIR (files $WINGS_DATA) on $WINGS_HOST:$WINGS_PORT docker=yes"
 ask_yn "Continue?" "y" || die "Cancelled."
 
 # --------------------------------------------------------------- dependencies
 section "Installing dependencies"
-step "Base system packages" pkg_install "curl ca-certificates openssl tar xz-utils gzip" "curl ca-certificates openssl tar xz gzip" "curl ca-certificates openssl tar xz gzip"
+step "Base system packages" pkg_install "curl ca-certificates openssl tar xz-utils gzip iproute2 dnsutils procps gnupg" "curl ca-certificates openssl tar xz gzip iproute bind-utils procps-ng gnupg2" "curl ca-certificates openssl tar xz gzip iproute2 bind procps-ng gnupg"
 step "Node.js 22" install_node; c_ok "Node.js $(node -v)"
 if [ "$DO_WINGS" = 1 ]; then
   step "Docker Engine (enabled at boot)" install_docker
 fi
 
+verify_requirements
 # ----------------------------------------------------------------- the panel
 if [ "$DO_PANEL" = 1 ]; then
   c_info "Installing the panel..."
@@ -348,7 +452,7 @@ if [ "$DO_WINGS" = 1 ]; then
   usermod -aG docker wings   # members of the docker group can control Docker, which is root-equivalent: the wings user is only used by the node daemon
   install -d -m 755 "$WINGS_DIR"; install -d -o wings -g wings -m 750 "$WINGS_DATA"; install -d -m 750 -g wings /etc/wings
   cp -r "$SRC/wings/." "$WINGS_DIR/"
-  write_json /etc/wings/config.json "{\"token\":\"$NODE_TOKEN\",\"host\":\"$WINGS_HOST\",\"port\":$WINGS_PORT,\"data_dir\":\"$WINGS_DATA\",\"docker\":$([ "$USE_DOCKER" = 1 ] && echo true || echo false)}"
+  write_json /etc/wings/config.json "{\"token\":\"$NODE_TOKEN\",\"host\":\"$WINGS_HOST\",\"port\":$WINGS_PORT,\"data_dir\":\"$WINGS_DATA\",\"docker\":true,\"require_container\":true}"
   chown root:wings /etc/wings/config.json; chmod 640 /etc/wings/config.json
   command -v tar >/dev/null || die "tar is required for backups."
   cat > /etc/systemd/system/wings.service <<UNIT
@@ -371,6 +475,8 @@ TimeoutStopSec=90
 WantedBy=multi-user.target
 UNIT
 fi
+
+if [ "$SFTP" = 1 ]; then step "SFTP access (OpenSSH)" install_sftp; fi
 
 # --------------------------------------------------------------------- Caddy
 if [ -n "$DOMAIN" ]; then
@@ -464,12 +570,23 @@ if [ -n "$DOMAIN" ]; then
   [ "$LE_STAGING" = 1 ] && c_warn "  You chose STAGING: browsers will show a warning. For a real certificate, re-run the installer and answer 'n' to staging."
 fi
 if [ "$FAIL" = 0 ]; then
-  printf '\n  %s' "$C_GRN"
-  cat <<'DONE'
-  ╭──────────────────────────────────────────────╮
-  │   ✦  Stratus is online. Happy hosting!  ✦    │
-  ╰──────────────────────────────────────────────╯
-DONE
-  printf '%s\n' "$C_RST"
+  printf '\n%s' "$C_YEL"
+  cat <<'ROCKET'
+                 ,
+                / \
+               /   \        S T R A T U S
+              |  ▲  |       is online.
+              |  |  |
+             /|  |  |\
+            / |  |  | \
+           '  '--'--'  '
+            ~~~~~~~~~~~~
+ROCKET
+  printf '%s' "$C_RST"
+  local url="http://<this-server>:${PANEL_PORT:-8080}"
+  [ -n "$DOMAIN" ] && url="https://$DOMAIN"
+  [ "$DO_PANEL" = 1 ] && summary_box "Your Stratus install" "Panel      $url" "Login      ${ADMIN_USER:-admin}" "Logs       journalctl -u stratus-panel -f" "Install log $LOG"
+  [ "$DO_WINGS" = 1 ] && summary_box "Wings (node)" "Listening  ${WINGS_HOST:-127.0.0.1}:${WINGS_PORT:-9090}" "Logs       journalctl -u wings -f" "Docker     $(docker --version 2>/dev/null | cut -d, -f1)"
+  echo
 fi
 exit "$FAIL"

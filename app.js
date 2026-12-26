@@ -85,12 +85,24 @@ function resetView(token) {
 // ---------- servers list + creation ----------
 async function serversView() {
   const greet = h('p', { class: 'greet' }, T('servers.welcome', { name: ME.username }));
-  const list = h('div', { class: 'card' }, [0, 1, 2].map(() => h('div', { class: 'skel' }))); mount(shell('servers', h('h2', {}, T('servers.title')), greet, list));
+  const selected = new Set(); const filter = field('Search by name, owner or tag');
+  const list = h('div', { class: 'card' }, [0, 1, 2].map(() => h('div', { class: 'skel' })));
+  const bulk = (action, label, cls) => h('button', { class: cls || 'g', onclick: act(async () => {
+    if (!selected.size) throw new Error('Select one or more servers first (tick the boxes).');
+    const r = await api('POST', '/servers/bulk', { ids: [...selected], action }); const bad = r.results.filter((x) => !x.ok);
+    toast(bad.length ? `${r.results.length - bad.length} done, ${bad.length} failed: ${bad[0].error}` : `${action} done for ${r.results.length} server(s)`, bad.length > 0); await draw(); }) }, label);
   const draw = async () => {
-    const rows = await api('GET', '/servers');
-    list.replaceChildren(...(rows.length ? rows.map((s) => h('div', { class: 'row' }, h('div', { class: 'grow' }, h('span', { class: 'dot ' + s.status }), h('b', {}, s.name),
-      h('div', { class: 'meta' }, `${s.node}${s.addr ? ' · ' + s.addr : ''}${s.egg ? ' · ' + s.egg : ''} · owner ${s.owner} · ${s.mem}/${s.memory} MB${s.status === 'running' ? ' · CPU ' + s.cpu + '%' : ''}`)), h('a', { class: 'btn', href: '#/s/' + s.id }, 'Manage'))) : ['No servers yet.']));
+    const rows = await api('GET', '/servers'), q = filter.value.trim().toLowerCase();
+    const shown = rows.filter((s) => !q || s.name.toLowerCase().includes(q) || s.owner.toLowerCase().includes(q) || (s.tags || []).some((t) => t.includes(q)));
+    list.replaceChildren(...(shown.length ? shown.map((s) => h('div', { class: 'row' },
+      h('input', { type: 'checkbox', class: 'cb', checked: selected.has(s.id) ? '' : null, onchange: (e) => { e.target.checked ? selected.add(s.id) : selected.delete(s.id); } }),
+      h('div', { class: 'grow' }, h('span', { class: 'dot ' + s.status }), h('b', {}, s.name), s.addr ? h('span', { class: 'pill addr' }, s.addr) : null,
+        (s.tags || []).map((t) => h('span', { class: 'pill' }, t)),
+        h('div', { class: 'meta' }, `${s.node}${s.egg ? ' · ' + s.egg : ''} · owner ${s.owner} · ${s.mem}/${s.memory} MB${s.status === 'running' ? ' · CPU ' + s.cpu + '%' : ''}${s.players ? ' · players ' + s.players : ''}`)),
+      h('a', { class: 'btn', href: '#/s/' + s.id }, 'Manage'))) : [h('div', { class: 'meta' }, rows.length ? 'Nothing matches that search.' : 'No servers yet.')]));
   };
+  filter.addEventListener('input', () => draw());
+  mount(shell('servers', h('h2', {}, T('servers.title')), greet, h('div', { class: 'bar' }, filter), h('div', { class: 'bar' }, bulk('start', 'Start selected', 's'), bulk('restart', 'Restart selected'), bulk('stop', 'Stop selected', 'k'), bulk('backup', 'Back up selected')), list));
   await act(draw)(); timer = setInterval(act(draw), 5000);
   if (hasG('servers.create')) $app.querySelector('main').append(await newServerForm());
 }
@@ -121,12 +133,12 @@ async function serverView(id, tab) {
   const s = await api('GET', '/servers/' + id);
   const tabs = [];
   if (can(s, 'console.read') || can(s, 'power.start') || can(s, 'power.stop') || can(s, 'power.restart') || can(s, 'power.kill') || can(s, 'console.send')) tabs.push(['console', 'Console']);
-  tabs.push(['stats', 'Stats']); if (can(s, 'files.read')) tabs.push(['files', 'Files']); if (can(s, 'backups.read')) tabs.push(['backups', 'Backups']); tabs.push(['startup', 'Startup'], ['network', 'Network']);
+  tabs.push(['stats', 'Stats']); if (can(s, 'files.read')) tabs.push(['files', 'Files']); if (can(s, 'files.write')) tabs.push(['software', 'Software']); if (can(s, 'backups.read')) tabs.push(['backups', 'Backups']); tabs.push(['startup', 'Startup'], ['network', 'Network']);
   if (can(s, 'databases.read')) tabs.push(['databases', 'Databases']); if (can(s, 'schedules.manage')) tabs.push(['schedules', 'Schedules']); if (can(s, 'users.manage')) tabs.push(['sharing', 'Sharing']); if (hasG('servers.all')) tabs.push(['settings', 'Settings']);
   tab = tabs.some((t) => t[0] === tab) ? tab : tabs[0][0];
-  const body = h('div'); mount(shell('servers', h('a', { href: '#/' }, '← Servers'), h('h2', {}, s.name, s.addr ? h('span', { class: 'pill addr' }, s.addr) : null),
+  const body = h('div'); mount(shell('servers', h('a', { href: '#/' }, '← Servers'), h('h2', {}, s.name, s.addr ? h('span', { class: 'pill addr' }, s.addr) : null, s.join_info ? h('button', { class: 'g sm', onclick: copy(s.join_info) }, 'Copy join info') : null),
     h('div', { class: 'tabs' }, tabs.map(([k, l]) => h('button', { class: tab === k ? 'on' : '', onclick: () => { location.hash = `#/s/${id}/${k}`; } }, l))), body));
-  await ({ console: consoleTab, stats: statsTab, files: filesTab, backups: backupsTab, startup: startupTab, network: networkTab, databases: databasesTab, schedules: schedulesTab, sharing: sharingTab, settings: settingsTab })[tab](body, s);
+  await ({ console: consoleTab, stats: statsTab, files: filesTab, software: softwareTab, backups: backupsTab, startup: startupTab, network: networkTab, databases: databasesTab, schedules: schedulesTab, sharing: sharingTab, settings: settingsTab })[tab](body, s);
 }
 
 function consoleTab(body, s) {
@@ -170,6 +182,7 @@ async function filesTab(body, s) {
     box.replaceChildren(h('div', { class: 'card' }, h('h3', {}, '/' + p), ta, h('div', { class: 'bar' }, W ? h('button', { class: 's', onclick: act(async () => { await call({ op: 'write', path: p, content: ta.value }); toast('Saved'); }) }, 'Save') : h('span', { class: 'meta' }, 'Read-only (no write permission)'), h('button', { class: 'g', onclick: act(() => list(dir)) }, 'Back'))));
   }
   await list('');
+  body.append(searchCard(s, list)); body.append(await trashCard(s, () => list(dir))); if (can(s, 'sftp.access')) body.append(sftpCard(s));
 }
 
 async function backupsTab(body, s) {
@@ -243,7 +256,7 @@ async function sharingTab(body, s) {
 }
 
 async function settingsTab(body, s) {
-  await automationCards(body, s);
+  await automationCards(body, s); await metaCard(body, s);
   const f = { name: field('Name', { value: s.name }), owner: field('Owner', { value: s.owner }), memory: field('Memory MB', { value: s.memory }), cmd: field('Start command', { value: s.cmd || '' }), image: field('Docker image', { value: s.image || '' }), stop_cmd: field('Stop command', { value: s.stop_cmd || '' }), db_limit: field('Database limit', { value: s.db_limit }), cpu_limit: field('CPU limit, % of one core (0 = unlimited; Docker mode only)', { value: s.cpu_limit || 0 }), disk_limit: field('Disk limit MB (0 = unlimited)', { value: s.disk_limit || 0 }), pids_limit: field('Process limit (0 = unlimited; Docker mode or watchdog)', { value: s.pids_limit || 0 }) };
   const purge = h('input', { type: 'checkbox' });
   body.append(h('div', { class: 'card' }, h('h3', {}, 'Settings'), ...Object.values(f), h('p', { class: 'meta' }, 'Command, image and memory apply the next time the server starts. Use {{PORT}}, {{MEMORY}}, {{SERVER_IP}} and egg variables like {{JARFILE}} in the command.'),
@@ -466,6 +479,67 @@ async function groupsCard(box) {
         h('button', { onclick: act(async () => { const perms = catalog.filter((p, i) => boxes[i].input.checked).map((p) => p.key); await api('POST', '/groups', { name: name.value, perms }); toast('Group created'); await reload(); }) }, 'Create group')));
   };
   await act(reload)();
+}
+
+// ---------- files: search and trash ----------
+function searchCard(s, list) {
+  const q = field('Search file names, e.g. server.properties'), out = h('div');
+  const go = act(async () => { const r = await api('POST', `/servers/${s.id}/files`, { op: 'search', query: q.value });
+    out.replaceChildren(...(r.results.length ? r.results.map((x) => h('div', { class: 'row link', onclick: act(() => list(x.dir ? x.rel : x.rel.split('/').slice(0, -1).join('/'))) }, (x.dir ? '📁 ' : '📄 ') + x.rel)) : [h('div', { class: 'meta' }, 'No matches')])); });
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  return h('div', { class: 'card' }, h('h3', {}, 'Find a file'), h('div', { class: 'bar' }, q, h('button', { onclick: go }, 'Search')), out);
+}
+async function trashCard(s, reload) {
+  const box = h('div');
+  const draw = async () => {
+    const r = await api('POST', `/servers/${s.id}/files`, { op: 'trash_list' });
+    box.replaceChildren(h('div', { class: 'bar' }, h('h3', { class: 'grow' }, 'Trash'), r.items.length ? h('button', { class: 'k sm', onclick: act(async () => { if (confirm('Delete everything in the trash for good?')) { await api('POST', `/servers/${s.id}/files`, { op: 'trash_empty' }); await draw(); } }) }, 'Empty trash') : null),
+      r.items.length ? r.items.map((it) => h('div', { class: 'row' }, h('div', { class: 'grow' }, (it.dir ? '📁 ' : '📄 ') + it.rel, h('div', { class: 'meta' }, `deleted ${fmtTime(it.deleted)} · kept for 7 days`)),
+        h('button', { class: 'g sm', onclick: act(async () => { await api('POST', `/servers/${s.id}/files`, { op: 'trash_restore', id: it.id }); toast('Restored'); await draw(); reload(); }) }, 'Restore'),
+        h('button', { class: 'k sm', onclick: act(async () => { await api('POST', `/servers/${s.id}/files`, { op: 'trash_empty', id: it.id }); await draw(); }) }, 'Delete for good'))) : h('div', { class: 'meta' }, 'The trash is empty. Deleted files stay here for 7 days.'));
+  };
+  await act(draw)(); return h('div', { class: 'card' }, box);
+}
+
+function sftpCard(s) {
+  const out = h('div');
+  const make = act(async () => {
+    if (!confirm('Create or reset the SFTP login? The old password stops working.')) return;
+    const r = await api('POST', `/servers/${s.id}/sftp`, {});
+    out.replaceChildren(h('div', { class: 'card newkey' }, h('b', {}, 'SFTP login (shown once):'),
+      h('div', { class: 'codes' }, h('code', {}, 'Host: ' + r.host + ':' + r.port), h('code', {}, 'Username: ' + r.username), h('code', {}, 'Password: ' + r.password)),
+      h('p', { class: 'meta' }, "Use SFTP (not FTP) in FileZilla or WinSCP. The login only reaches this server's files.")));
+  });
+  return h('div', { class: 'card' }, h('h3', {}, 'SFTP access'), h('p', { class: 'meta' }, 'Connect with FileZilla or WinSCP to manage files. Creating a new login replaces the old password.'), h('button', { onclick: make }, 'Create or reset SFTP login'), out);
+}
+
+
+// ---------- server: discovery settings (tags, join info, player count, idle stop) ----------
+async function metaCard(body, s) {
+  if (!hasG('servers.all')) return;
+  const tags = field('Tags, comma-separated (for example mc, friends, test)', { value: (s.tags || []).join(', ') }), join = field('Join info players copy (address, Discord invite, Steam link)', { value: s.join_info || '' });
+  const qt = h('select', {}, [['', 'No player count'], ['minecraft', 'Minecraft (Server List Ping)'], ['source', 'Source engine: CS2, Rust and similar (A2S)']].map(([v, l]) => h('option', { value: v }, l))); qt.value = s.query_type || '';
+  const idle = field('Stop automatically after this many minutes with nobody online (0 = off; needs a player count)', { type: 'number', min: '0', value: s.idle_minutes || 0 });
+  body.prepend(h('div', { class: 'card' }, h('h3', {}, 'Discovery and idle stop'), tags, join, h('label', { class: 'meta' }, 'Player count'), qt, idle,
+    h('button', { onclick: act(async () => { await api('PATCH', `/servers/${s.id}`, { tags: tags.value.split(',').map((x) => x.trim()).filter(Boolean), join_info: join.value, query_type: qt.value, idle_minutes: Number(idle.value) || 0 }); toast('Saved'); }) }, 'Save')));
+}
+
+// ---------- server: Software (Paper, Fabric, Modrinth) ----------
+async function softwareTab(body, s) {
+  const note = h('p', { class: 'meta' }, 'Installs are checked against the publisher\'s checksum before they are kept. Stop the server before installing, then start it again.');
+  const paper = await api('GET', '/catalog/paper').catch(() => ({ versions: [] })), fab = await api('GET', '/catalog/fabric').catch(() => ({ game: [] }));
+  const pv = h('select', {}, paper.versions.map((v) => h('option', { value: v }, v))), fv = h('select', {}, fab.game.map((v) => h('option', { value: v }, v)));
+  const kind = h('select', {}, h('option', { value: 'plugin' }, 'Plugin (Paper, into plugins/)'), h('option', { value: 'mod' }, 'Mod (Fabric, into mods/)')), q = field('Search Modrinth, e.g. essentials, worldedit'), hits = h('div'), versions = h('div');
+  const search = act(async () => { const r = await api('GET', `/catalog/modrinth/search?q=${encodeURIComponent(q.value)}&kind=${kind.value}&game=${encodeURIComponent(fv.value || paper.versions[0] || '')}`);
+    hits.replaceChildren(...(r.hits.length ? r.hits.map((x) => h('div', { class: 'row' }, h('div', { class: 'grow' }, h('b', {}, x.title), h('div', { class: 'meta' }, x.description)), h('button', { class: 'g sm', onclick: act(async () => { const v = await api('GET', `/catalog/modrinth/versions?id=${encodeURIComponent(x.id)}&loader=${kind.value === 'plugin' ? 'paper' : 'fabric'}&game=${encodeURIComponent(fv.value || paper.versions[0] || '')}`);
+      versions.replaceChildren(h('h3', {}, 'Versions of ' + x.title), ...(v.versions.length ? v.versions.map((ver) => h('div', { class: 'row' }, h('div', { class: 'grow' }, ver.version, h('div', { class: 'meta' }, ver.game_versions.join(', '))),
+        h('button', { class: 's sm', onclick: act(async () => { await api('POST', `/servers/${s.id}/catalog-install`, { kind: 'modrinth', version_id: ver.id, folder: kind.value === 'plugin' ? 'plugins' : 'mods' }); toast('Installed ' + ver.version); }) }, 'Install'))) : [h('div', { class: 'meta' }, 'No versions for this loader and version.')])); }) }, 'Versions'))) : [h('div', { class: 'meta' }, 'Nothing found.')]));
+  });
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') search(); });
+  body.append(h('div', { class: 'card' }, h('h3', {}, 'Paper (Minecraft server)'), note,
+    paper.versions.length ? h('div', { class: 'bar' }, pv, h('button', { onclick: act(async () => { await api('POST', `/servers/${s.id}/catalog-install`, { kind: 'paper', version: pv.value }); toast('Paper ' + pv.value + ' installed as server.jar'); }) }, 'Install Paper')) : h('div', { class: 'meta' }, 'The catalog is unreachable right now.')),
+    h('div', { class: 'card' }, h('h3', {}, 'Fabric (Minecraft mods)'), fab.game.length ? h('div', { class: 'bar' }, fv, h('button', { onclick: act(async () => { await api('POST', `/servers/${s.id}/catalog-install`, { kind: 'fabric', game: fv.value }); toast('Fabric ' + fv.value + ' installed as server.jar'); }) }, 'Install Fabric')) : h('div', { class: 'meta' }, 'The catalog is unreachable right now.')),
+    h('div', { class: 'card' }, h('h3', {}, 'Modrinth: plugins and mods'), h('div', { class: 'bar' }, kind, q, h('button', { onclick: search }, 'Search')), hits, versions));
 }
 
 // ---------- router ----------
