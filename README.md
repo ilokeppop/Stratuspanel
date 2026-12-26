@@ -1,141 +1,261 @@
-# Stratus Panel
+<div align="center">
 
-A lightweight game server control panel in the spirit of Pterodactyl: a web **panel** plus **Wings**, a daemon that runs the servers on each machine.
+<img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&customColorList=12,26,42&height=260&section=header&text=STRATUS%20PANEL&fontSize=76&fontAlignY=32&desc=Game%20Servers.%20Zero%20Bloat.&descAlignY=58&descSize=24&animation=fadeIn&fontColor=ffffff" width="100%"/>
 
-Both parts are plain Node.js with **no packages to install**: no PHP, MySQL, Redis, Composer or build step. The panel is one process with a built-in SQLite database.
+<img src="https://img.shields.io/badge/Node-22.5%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white" />
+<img src="https://img.shields.io/badge/SQLite-Built%20in-003B57?style=for-the-badge&logo=sqlite&logoColor=white" />
+<img src="https://img.shields.io/badge/Dependencies-Zero-2ECC71?style=for-the-badge" />
+<img src="https://img.shields.io/badge/Eggs%20%26%20Nests-FF6B6B?style=for-the-badge" />
+<img src="https://img.shields.io/badge/Ports-FF6B6B?style=for-the-badge" />
+<img src="https://img.shields.io/badge/Limits-Memory%20CPU%20Disk-8A2BE2?style=for-the-badge" />
+<img src="https://img.shields.io/badge/MySQL-Per%20Server-4479A1?style=for-the-badge&logo=mysql&logoColor=white" />
 
+<br/>
+
+**A Pterodactyl-style panel + Wings daemon in plain Node.js**
+No PHP · No Redis · No Composer · No build step
+
+<br/>
+
+[⚡ Install](#-install) &nbsp;·&nbsp; [✨ Features](#-features) &nbsp;·&nbsp; [🥚 Eggs](#-eggs-and-nests) &nbsp;·&nbsp; [🔌 Ports](#-port-allocations) &nbsp;·&nbsp; [📏 Limits](#-per-server-limits) &nbsp;·&nbsp; [🗄️ Databases](#-databases)
+
+</div>
+
+---
+
+> [!TIP]
+> **TL;DR:** One Node process for the panel, one Wings daemon per machine, SQLite included. Eggs, ports, per-server limits, databases, API keys, email, crash recovery, cloning, notifications and permission groups are built in.
+
+### 🏗️ How it fits together
+
+```text
+ 🌐 Browser ──HTTPS──> 🔒 Caddy (optional) ──> 🎛️ Panel ──HTTP + token──> 🪽 Wings (node 1)
+                                                    │  │                └─> 🪽 Wings (node 2) ...
+                                                🗄️ SQLite  └─ mysql client ─> MariaDB / MySQL
 ```
- Browser ──HTTPS──> Caddy (optional) ──> Panel ──HTTP + token──> Wings (node 1)
-                                           │  │                └─> Wings (node 2) ...
-                                       SQLite  └─ mysql client ─> MariaDB/MySQL (per-server databases)
-```
 
-## Features
+| Piece | Job |
+| :--- | :--- |
+| 🎛️ **Panel** | Web UI + API. Single process. Built-in SQLite. |
+| 🪽 **Wings** | Runs servers, files, backups, ports and limits. |
+| 🔒 **Caddy** | Optional. Free HTTPS, auto-renewed. |
+| 🐳 **Docker** | Now installed automatically with Wings. Required for full isolation. |
+| 🗄️ **MySQL** | Optional. Per-server databases. |
 
-**Servers**
-- Start, stop, restart, kill; live console (streamed, not polled); command box; memory and CPU graphs
-- **Eggs and nests:** reusable server templates (start command, Docker image, variables, optional file downloads); import and export as JSON
-- **Port allocations:** per-node pools of IP:port, automatic assignment, extra ports per server, `{{PORT}}` in commands, ports published in Docker mode, "port already in use" check
-- **Startup variables:** users can edit the variables an egg marks as editable
-- **Files:** browse, edit, upload, download, rename, delete; jailed to the server's folder
-- **Backups:** create, download, restore, delete
-- **Crash recovery:** optional auto-restart when a server crashes (gives up after 5 restarts in an hour), with an email to the owner. Stopping a server yourself never counts as a crash
-- **Resource history:** CPU and memory graphs for 1 hour to 7 days, sampled every minute while a server runs
-- **Cloning:** copy a stopped server's files and settings into a new server (admins)
-- **Per-server limits:** CPU (percent of one core), disk (MB of files) and process count, set when creating a server or in its Settings tab. See *Per-server limits* below
-- **Moving between nodes:** copy a stopped server's files to another node and remove them from the old one (admins). Extra port allocations are released; the primary port is reassigned
-- **Scheduled actions:** every N minutes run a power action, a console command, or a backup
-- **Databases:** each server can create MySQL/MariaDB databases (generated credentials, password rotation, per-server limit)
+---
 
-**People and access**
-- Admin and user roles; admins create servers, nodes, eggs, users
-- **Fine-grained sharing:** give another user exactly the permissions you choose (19 of them: console, each power action, files read/write/delete, backups, startup, network, schedules, databases, sharing)
-- **API keys:** automate the panel with `Authorization: Bearer stk_...` (full or read-only, optional IP allow-list)
-- **Email (SMTP):** password-reset links, user invitations, sharing notices
-- Scrypt password hashing, optional TOTP 2FA with **8 one-time recovery codes**, a **sign-in activity log** per user (IP, browser, success or failure), CSRF protection, login rate limiting, strict CSP
-- **Notifications:** an in-panel Alerts page with an unread badge, plus optional **Discord and Slack webhooks** that receive the same messages. Crashes, finished moves and clones, failed schedules and recovery-code use all notify the right person
-- **Permission groups:** admins create groups with panel-wide permissions (create servers, manage nodes, manage eggs, manage users, change settings, see all activity, full control of every server) and add members. Groups work alongside per-server sharing
-- **Themes and language:** system, dark or light theme, four accent colours, and English, Spanish or German for the navigation and main headings
-- Node tokens, database passwords and the SMTP password are **encrypted at rest**
+## ✨ Features
 
-## Requirements
+<div align="center">
 
-- Linux with **systemd** (Debian/Ubuntu, Fedora/RHEL, or Arch for the installer)
-- Root access for installation
-- Node.js **22.5+** for the panel (the installer sets this up); Wings needs Node 18+
-- `tar` on every node (used for backups)
-- **Docker** is installed for you whenever Wings is installed (the installer enables it at boot and checks it answers). It is required for Wings' isolation and for the CPU, memory and process limits
-- A `mysql` or `mariadb` command-line client on the panel machine, only if you want per-server databases (the installer can set this up)
+| 🎮 Servers | 📁 Files | 💾 Backups |
+| :--- | :--- | :--- |
+| Start · Stop · Restart · Kill | Browse · Edit · Upload | Create · Download · Restore |
+| Live streamed console | Rename · Delete · New folder | `tar.gz` |
+| CPU + Memory graphs | Jailed to server folder | 10 per server by default |
 
-## Install
+| 🥚 Eggs | 🔌 Ports | 📏 Per-Server Limits |
+| :--- | :--- | :--- |
+| Reusable templates | IP:port pools per node | Memory · CPU · Disk · PIDs |
+| Start command + variables | Auto assign, extra ports | Docker + watchdog enforcement |
+| Docker image + downloads | `{{PORT}}` in commands | Stats tab shows usage |
 
-Keep `install.sh`, `uninstall.sh`, `panel/` and `wings/` together in one folder, then:
+| 🛡️ Recovery | 🧬 Clone + Move | 📊 History |
+| :--- | :--- | :--- |
+| Auto-restart on crash | Clone stopped server | CPU + memory 1h to 7 days |
+| Gives up after 5 in 1 hour | Move to another node | Sampled every minute |
+| Email to owner | Extra ports released |  |
+
+| 👥 People | 🔗 Sharing | 🔑 API + Email |
+| :--- | :--- | :--- |
+| Admin + user roles | 19 fine-grained permissions | `Bearer stk_...` keys |
+| Permission groups | Presets: Full, Console, Read-only | Read-only + IP allow-list |
+| TOTP 2FA + 8 recovery codes | Tabs follow permissions | SMTP reset + invites |
+
+| 🔔 Notifications | 🎨 Themes | 🔒 Security |
+| :--- | :--- | :--- |
+| In-panel Alerts + badge | System · Dark · Light | Scrypt · CSRF · Strict CSP |
+| Discord + Slack webhooks | 4 accent colours | Encrypted at rest |
+| Crashes, moves, schedules | EN · ES · DE navigation | Sign-in activity log |
+
+</div>
+
+---
+
+## 📋 Requirements
+
+- [x] 🐧 Linux + **systemd**: Debian/Ubuntu, Fedora/RHEL, Arch for installer
+- [x] 🔑 Root for installation
+- [x] 🟢 Node.js **22.5+** panel (installer sets it up) · Wings needs 18+
+- [x] 📦 `tar` on every node
+- [x] 🐳 **Docker** - Now installed automatically whenever Wings is installed. Installer enables it at boot and checks it answers. Required for isolation and for CPU, memory and process limits
+- [ ] 🗄️ `mysql` / `mariadb` client on panel machine, only for per-server databases
+
+---
+
+## 📦 Install
+
+> [!WARNING]
+> Keep `install.sh`, `uninstall.sh`, `panel/` and `wings/` together in one folder.
 
 ```bash
 sudo bash install.sh
 ```
 
-The installer asks what to install (panel, Wings, or both), directories and ports, the admin login, optional HTTPS and optional databases. Installing Wings always installs and enables Docker. When it finishes it prints the panel URL.
+**Installer asks:**
+1. 🎛️ Panel only · 🪽 Wings only · 🚀 Both
+2. Directories, ports, admin login
+3. HTTPS? Databases?
+
+Installing Wings always installs and enables Docker. When it finishes, it prints your panel URL. 🎉
 
 | What | Where |
-|---|---|
-| Panel code | `/opt/stratus/panel` |
-| Panel database + encryption key | `/var/lib/stratus/` (`stratus.db`, `secret.key`) |
-| Panel config | `/etc/stratus/config.json` |
-| Wings code | `/opt/wings` |
-| Server files / backups | `/var/lib/wings/servers/<id>/data`, `/var/lib/wings/backups/<id>` |
-| Wings config | `/etc/wings/config.json` |
-| Services | `stratus-panel`, `wings` (systemd) |
+| :--- | :--- |
+| 🎛️ Panel code | `/opt/stratus/panel` |
+| 🗄️ DB + key | `/var/lib/stratus/` (`stratus.db`, `secret.key`) |
+| ⚙️ Panel config | `/etc/stratus/config.json` |
+| 🪽 Wings code | `/opt/wings` |
+| 🎮 Files / Backups | `/var/lib/wings/servers/<id>/data` · `/var/lib/wings/backups/<id>` |
+| ⚙️ Wings config | `/etc/wings/config.json` |
+| 🧩 Services | `stratus-panel` · `wings` |
 
-**Upgrading from an earlier Stratus version:** run `sudo bash install.sh --update`. The database upgrades itself on first start: your users, servers and nodes are kept, node tokens get encrypted, users who were shared a server keep their previous access, and the starter eggs are added.
+> [!TIP]
+> **Upgrading:** `sudo bash install.sh --update` - DB upgrades itself on first start, users/servers/nodes kept, tokens encrypted, shared users keep previous access, starter eggs added.
 
-### HTTPS with Let's Encrypt
+<details>
+<summary><b>🔒 HTTPS with Let's Encrypt - click to expand</b></summary>
 
-Answer **y** to the HTTPS question and give a domain name. The installer sets up [Caddy](https://caddyserver.com), which gets a certificate from Let's Encrypt and renews it automatically. It asks for a domain, an optional email for expiry notices, and whether to use Let's Encrypt **staging** (test certificates with no rate limits; browsers will warn) for a dry run.
+<br/>
 
-**DNS check:** before installing anything, the installer compares your domain's DNS with this server's public IP and warns you:
+Answer **y**, give a domain. Installer sets up [Caddy](https://caddyserver.com) as reverse proxy. Cert from Let's Encrypt, auto-renewed. No cron.
 
-| Warning | What it means |
-|---|---|
-| No DNS records | Create an `A` record pointing to this server |
-| `A` record points elsewhere | Let's Encrypt would validate the wrong machine |
-| `AAAA` (IPv6) record doesn't match | The most common cause of failures: Let's Encrypt prefers IPv6. Fix or delete the `AAAA` record |
-| Could not detect this server's IP | The record can't be verified automatically |
+Asks for: domain (e.g. `panel.example.com`), optional email, optional **staging** for a dry run (browsers warn, re-run with **n** for real cert).
 
-After a warning you can fix DNS and press **r** to re-check, **c** to continue anyway, or **a** to abort. With Cloudflare, use *DNS only* (grey cloud) until the certificate is issued. The installer also warns if something else is on port 80/443, offers to open them in `ufw`/`firewalld`, and at the end checks that the certificate was really issued. If it wasn't, Caddy keeps retrying; see `journalctl -u caddy -n 40`.
+**DNS check** runs before anything installs:
 
-### Adding more nodes
+| Warning | Fix |
+| :--- | :--- |
+| No DNS records | Create an `A` record to this server |
+| `A` points elsewhere | Let's Encrypt would check the wrong machine |
+| `AAAA` does not match | #1 failure. Let's Encrypt prefers IPv6. Fix or delete it |
+| Could not detect IP | Cannot verify automatically |
 
-On the extra machine run the installer and choose **Wings only**. It prints a URL and a token. In the panel, open **Nodes → Add node** and enter them. Open Wings' port (9090 by default) **only to the panel's IP address**.
+Press **r** re-check · **c** continue · **a** abort
 
-## First steps
+> [!CAUTION]
+> Cloudflare? Use **DNS only** (grey cloud) until cert is issued.
 
-1. Log in with the admin account you created.
-2. **Nodes:** check your node is *online*, then click **Ports** and add some allocations, for example `25565-25575`.
-3. **Users:** create accounts (or invite people by email once email is set up).
-4. **Servers → New server:** pick an **egg** (for example *Minecraft / Java Edition*), the owner and node. The first free port is assigned automatically.
-5. Open the server → **Files** → upload your server jar → **Console** → **Start**.
+Also warns if nginx/Apache is on 80/443, offers to open `ufw`/`firewalld`, and verifies the cert was really issued.
 
-## Eggs and nests
+```bash
+journalctl -u caddy -n 40
+```
 
-An egg describes a kind of server. Under **Eggs** you can edit the built-in ones (Minecraft Java, Node.js, Python), create your own, and import/export them as JSON to share.
+Re-running only replaces `/etc/caddy/stratus.caddy`. Other sites untouched.
 
-An egg has:
-- a **start command**, which may contain placeholders: `{{PORT}}`, `{{SERVER_IP}}`, `{{MEMORY}}`, `{{SERVER_ID}}` and your own variables such as `{{JARFILE}}`
-- an optional **Docker image** and **stop command**
-- **variables**: a `KEY`, label, default value and whether users may edit it. Every variable is also passed to the process as an environment variable
-- optional **downloads**: `https://` URLs fetched once when a server is created, for example the server jar. URLs and paths may use variables, e.g. `https://example.com/{{VERSION}}/server.jar`
+</details>
 
-A server gets its **own copy** of the egg's settings when created, so editing an egg later never changes existing servers.
+<details>
+<summary><b>🖥️ Adding more nodes - click to expand</b></summary>
 
-Rules to know:
-- Values used **inside the start command** may only contain letters, digits and `_ . : / @ = , + -` (so a value can never inject extra arguments). Anything else is still available as an environment variable.
-- Start commands are **not run through a shell**; quotes work, pipes and `&&` do not. Wrap with `sh -c '...'` if you need them (`$VARIABLES` then work inside the quotes).
-- Downloads only accept `https://`, follow at most 5 redirects, are size-limited (1 GB by default), and **refuse private, loopback and link-local addresses** so an egg cannot be used to probe your internal network. (`allow_private_downloads` in Wings' config turns that off for testing.)
+<br/>
 
-## Port allocations
+Extra machine: installer → **Wings only** → it prints URL + token.
+Panel → **Nodes → Add node** → paste them in.
 
-Under **Nodes → Ports**, add ports to a node, optionally bound to one IP (default: all addresses). Servers use one **primary** allocation, available as `{{PORT}}` / `{{SERVER_PORT}}`, and can have extra ones (users with the *Manage allocations* permission can add, remove and switch). An allocation belongs to one server at a time.
+> [!WARNING]
+> Open Wings port `9090` **only to the panel IP**.
 
-- Without Docker, Wings **refuses to start** a server whose port is already in use on the machine.
-- With Docker, each allocation is published for TCP and UDP.
-- Nodes without any allocations still work; servers just get no port.
+</details>
 
-## Databases
+---
 
-1. Install MariaDB/MySQL somewhere (the installer can do it on the panel machine) and make an account for the panel with `CREATE USER` and `GRANT OPTION` rights.
-2. **Settings → Database hosts → Test and add.** The panel checks the credentials before saving.
-3. Users with the right permission open a server's **Databases** tab and create databases. Names and passwords are generated (`s<serverid>_xxxx`), the password is shown with copy/rotate buttons, and each server has a limit (admins can change it in the server's Settings).
+## 🚀 First steps
 
-The panel talks to the database through the `mysql`/`mariadb` command-line client, with the admin password given in a temporary file that only the panel can read and that is deleted right after.
+1. 🔐 Log in as admin
+2. 🖥️ **Nodes** → check *online* → **Ports** → add `25565-25575`
+3. 👥 **Users** → create accounts or invite by email
+4. 🎮 **Servers → New server** → pick egg (*Minecraft Java*), owner, node. First free port auto-assigned
+5. 📁 **Files** → upload jar → 💻 **Console** → **Start**
 
-## Sharing and permissions
+Optional stop command (`stop`) = clean shutdown. Without it: SIGTERM / `docker stop`.
 
-On a server's **Sharing** tab, add a username and tick what they may do, or use a preset (*Everything*, *Console + power*, *Read-only*, *Nothing*). Permissions can be changed later. The tabs and buttons a user sees follow their permissions, and the server enforces them too. Owners and admins can always do everything.
+---
 
-## API keys
+## 🥚 Eggs and nests
 
-**Account → API keys → Create key.** The key is shown once.
+An egg = a kind of server. Edit built-ins (Minecraft Java, Node.js, Python), create your own, import/export JSON.
+
+**An egg has:**
+- Start command with `{{PORT}}`, `{{SERVER_IP}}`, `{{MEMORY}}`, `{{SERVER_ID}}`, `{{JARFILE}}` etc.
+- Optional Docker image + stop command
+- Variables: `KEY`, label, default, editable? Also passed as env vars
+- Optional downloads: `https://` URLs fetched once on create, e.g. `https://example.com/{{VERSION}}/server.jar`
+
+Server gets its **own copy** of egg settings. Editing egg later never changes existing servers.
+
+<details>
+<summary><b>Rules for eggs - click to expand</b></summary>
+
+- Values **inside start command** may only contain letters, digits and `_ . : / @ = , + -` so they cannot inject arguments. Others still work as env vars.
+- Start commands are **not shell**. Quotes work, pipes and `&&` do not. Wrap: `sh -c '...'`
+- Downloads: `https://` only, max 5 redirects, 1 GB default, **refuse private/loopback/link-local** addresses. `allow_private_downloads` in Wings config disables for testing.
+
+</details>
+
+---
+
+## 🔌 Port allocations
+
+**Nodes → Ports** → add ports, optionally bound to one IP.
+
+- One **primary** port per server → `{{PORT}}` / `{{SERVER_PORT}}`
+- Extra ports allowed, *Manage allocations* permission controls it
+- No Docker: Wings **refuses to start** if port already in use
+- Docker: each allocation published TCP + UDP
+- No allocations? Still works, server just gets no port
+
+---
+
+## 📏 Per-server limits
+
+| Limit | Setting | What it does | Enforced by |
+| :--- | :--- | :--- | :--- |
+| Memory | `memory` (MB) | Caps the server memory | Docker mode only (`-m`). Otherwise shown, not enforced |
+| CPU | `cpu_limit` (100 = one core, 0 = none) | Caps CPU time | Docker mode only (`--cpus`). Without Docker it is **not enforced** |
+| Disk | `disk_limit` (MB, 0 = none) | Caps the files in the server folder | Panel writes refused when over. Wings watchdog checks every 30s and **stops** a running server that goes over |
+| Processes | `pids_limit` (0 = none) | Caps number of processes | Docker mode (`--pids-limit`). Without Docker, Wings watchdog stops server when over |
+
+**Notes:**
+- Disk usage counts the server folder only. Backups are stored separately.
+- Disk limits apply immediately to panel writes. Other limits apply on next start.
+- Stats tab shows current disk use against the limit.
+- Watchdog interval is `watch_interval_ms` in `/etc/wings/config.json` (default 30000).
+- To enforce CPU and process limits without Docker, you need cgroups, which Stratus does not manage yet.
+
+---
+
+## 🗄️ Databases
+
+1. Install MariaDB/MySQL (installer can do it) + panel account with `CREATE USER` + `GRANT OPTION`
+2. **Settings → Database hosts → Test and add**
+3. Server → **Databases** tab → create. Names like `s<serverid>_xxxx`, copy/rotate password, per-server limit in Settings
+
+Panel uses `mysql`/`mariadb` CLI with password in a temp file only panel can read, deleted right after.
+
+---## 🔗 Sharing and permissions
+
+Server → **Sharing** → add user, tick permissions or pick preset: *Everything*, *Console + power*, *Read-only*, *Nothing*.
+
+Tabs/buttons follow permissions, server enforces them too. Owners + admins always have everything.
+
+**19 permissions:** console, each power action, files read/write/delete, backups, startup, network, schedules, databases, sharing.
+
+---
+
+## 🔑 API keys
+
+**Account → API keys → Create.** Shown once, stored as hash only.
 
 ```bash
 curl -H "Authorization: Bearer stk_..." https://panel.example.com/api/servers
@@ -143,43 +263,64 @@ curl -X POST -H "Authorization: Bearer stk_..." -H "Content-Type: application/js
      -d '{"action":"restart"}' https://panel.example.com/api/servers/SERVER_ID/power
 ```
 
-A key acts as its owner: a normal user's key sees their servers, an admin's key can use the admin endpoints. **Read-only** keys can only use `GET`. Keys can be limited to specific IP addresses, cannot change passwords, 2FA or other keys, and are stored only as hashes. Keys are limited to 600 requests per minute per IP.
+Acts as owner. Read-only = `GET` only. Optional IP allow-list. Cannot change passwords, 2FA or other keys. 600 req/min per IP.
 
-## Email
+---
 
-**Settings → Email:** set the **panel URL** (used inside emailed links, so it must be the address people really use), your SMTP server, and press *Send test*. SSL/TLS, STARTTLS and plain are supported; the panel refuses to send a password over an unencrypted connection to a remote server.
+## 📧 Email
 
-Then you get:
-- **Forgot password** on the login page (a one-hour, single-use link; works with the user's username or email)
-- **Invitations:** when creating a user, tick *Email an invitation link*; they choose their own password
-- A notice when someone is given access to a server
+**Settings → Email:** set **panel URL** (used in links, must be real address), SMTP server, *Send test*. SSL/TLS, STARTTLS, plain supported. Refuses to send password over unencrypted remote connection.
 
-Reset links put the token in the `#fragment` so it never reaches server logs or `Referer` headers.
+You get: **Forgot password** (1-hour single-use link, username or email), **Invitations** (tick *Email an invitation link*), sharing notices.
 
-## Per-server limits
+Reset token lives in `#fragment`, never hits logs or `Referer`.
 
-| Limit | Setting | What it does | Enforced by |
-|---|---|---|---|
-| Memory | `memory` (MB) | Caps the server's memory | Docker mode only (`-m`). Otherwise shown, not enforced |
-| CPU | `cpu_limit` (100 = one core, 0 = none) | Caps CPU time | Docker mode only (`--cpus`). Without Docker it is **not enforced** |
-| Disk | `disk_limit` (MB, 0 = none) | Caps the files in the server folder | Panel writes, uploads and imports are refused when they would go over. A watchdog in Wings checks every 30 seconds and **stops** a running server that goes over, so programs that write files are covered too |
-| Processes | `pids_limit` (0 = none) | Caps the number of processes the server starts | Docker mode (`--pids-limit`). Without Docker, the Wings watchdog stops the server when it goes over |
+---
 
-Notes:
-- Disk usage counts the server folder only. Backups are stored separately and are not counted.
-- A disk check can see a file become too large only at the moment it is written. The watchdog catches the rest within about 30 seconds.
-- Limits apply on the next start. Disk limits apply immediately to panel writes.
-- The Stats tab shows current disk use against the limit.
-- Wings' watchdog interval is `watch_interval_ms` in `/etc/wings/config.json` (default 30000).
-- To enforce CPU and process limits on a server without Docker, you need cgroups, which Stratus does not manage yet.
+## 👤 Accounts, notifications and groups
 
-## Configuration
+<details>
+<summary><b>🔑 Recovery codes + sign-in activity</b></summary>
 
-**Panel** (`/etc/stratus/config.json`): `{ "host": "127.0.0.1", "port": 8080, "data_dir": "/var/lib/stratus", "trust_proxy": true }`
+**Recovery codes:** Turning on 2FA shows 8 codes once. Each signs you in one time if you lose your authenticator. Generate new ones on Account page (old set invalidated). Using a code sends you a notification.
 
-Set `trust_proxy` to `true` only behind a reverse proxy (the installer does this for the Caddy setup).
+**Sign-in activity:** Account → *Recent sign-ins* shows last 30 sign-ins and failed attempts with IP and browser. Unexpected failures = someone guessing your password.
 
-**Wings** (`/etc/wings/config.json`):
+</details>
+
+<details>
+<summary><b>🔔 Discord and Slack webhooks</b></summary>
+
+Alerts page → *Send notifications*. Paste webhook (Discord: channel settings → Integrations → Webhooks; Slack: Incoming Webhook). Only `discord.com`/`discordapp.com` and `hooks.slack.com` accepted. Never pings everyone. Up to 5 per user.
+
+Crashes, finished moves and clones, failed schedules and recovery-code use all notify the right person, in-panel and on Discord/Slack if set up.
+
+</details>
+
+<details>
+<summary><b>👥 Permission groups + themes</b></summary>
+
+**Permission groups:** Users → *Permission groups*. Members get group permissions everywhere, not just shared servers. Admins always have everything. Group members can never change an admin password/role or delete an admin, even with *Manage users*.
+
+Group permissions: create servers, manage nodes, manage eggs, manage users, change settings, see all activity, full control of every server.
+
+**Themes and language:** Account → *Appearance*. System/dark/light, 4 accent colours, English/Spanish/German for navigation and main headings. Stored in browser, per device.
+
+</details>
+
+---
+
+## ⚙️ Configuration
+
+**Panel** `/etc/stratus/config.json`
+
+```json
+{ "host": "127.0.0.1", "port": 8080, "data_dir": "/var/lib/stratus", "trust_proxy": true }
+```
+
+`trust_proxy: true` only behind reverse proxy.
+
+**Wings** `/etc/wings/config.json`
 
 ```json
 { "token": "long-random-token", "host": "0.0.0.0", "port": 9090, "data_dir": "/var/lib/wings", "docker": true,
@@ -187,71 +328,67 @@ Set `trust_proxy` to `true` only behind a reverse proxy (the installer does this
   "tls": { "cert": "/path/fullchain.pem", "key": "/path/privkey.pem" } }
 ```
 
-`tls` is optional (use a certificate the panel trusts). Restart after editing: `sudo systemctl restart stratus-panel` / `wings`.
+`tls` optional, panel must trust cert. Restart after edit:
 
-## Command-line tools
+```bash
+sudo systemctl restart stratus-panel
+sudo systemctl restart wings
+```
+
+---
+
+## 🧰 CLI + Operations
 
 ```bash
 P="sudo -u stratus env STRATUS_CONFIG=/etc/stratus/config.json node --no-warnings /opt/stratus/panel/server.js"
 
-echo 'NEWPASSWORD' | $P --reset-password USERNAME        # reset a password
-echo 'PASSWORD'    | $P --create-admin NEWADMIN           # create an admin
-$P --add-node "Name" http://10.0.0.5:9090 TOKEN           # register a node
-$P --set-app-url https://panel.example.com                # URL used in emails
+echo 'NEWPASSWORD' | $P --reset-password USERNAME
+echo 'PASSWORD'    | $P --create-admin NEWADMIN
+$P --add-node "Name" http://10.0.0.5:9090 TOKEN
+$P --set-app-url https://panel.example.com
 echo 'DBPASS' | $P --add-dbhost "Name" 127.0.0.1 3306 ADMIN_USER
 ```
 
-Passwords are read from standard input so they never appear in the process list.
-
-## Operations
-
 ```bash
-journalctl -u stratus-panel -f      # panel logs
-journalctl -u wings -f              # Wings logs
-sudo bash install.sh --update       # install new code from this folder, keep all data
-sudo bash uninstall.sh              # remove (asks before deleting data)
+journalctl -u stratus-panel -f
+journalctl -u wings -f
+sudo bash install.sh --update
+sudo bash uninstall.sh
 ```
 
-**Back up the panel:** stop it (`systemctl stop stratus-panel`) and copy `/var/lib/stratus/`. **Keep `secret.key` with the database**: without it the encrypted values (node tokens, database and SMTP passwords) cannot be read. Game server files and backups live on each node under Wings' data directory.
+> [!CAUTION]
+> **Backup panel:** stop it, copy whole `/var/lib/stratus/` including `secret.key`. Without key, encrypted tokens/passwords are unreadable.
 
-## Accounts, notifications and groups
+---
 
-**Recovery codes.** Turning on 2FA shows eight codes once. Each code signs you in one time if you lose your authenticator. Generate new ones on the Account page (this invalidates the old set). Using a code sends you a notification.
+## 💡 Good to know
 
-**Sign-in activity.** Account page → *Recent sign-ins* shows your last 30 sign-ins and failed attempts with IP address and browser. An unexpected failure list is a sign someone is guessing your password.
+- 🐳 **Docker is used for servers that have a Docker image.** Eggs supply one (e.g. `eclipse-temurin:21-jre` for Minecraft). Memory, CPU and process limits are enforced for those servers. A server with no image runs as a plain process, so its limits are only partly enforced (see Per-server limits). Set an image on every server to get full isolation.
+- 🔓 **Docker group = root.** The `wings` user is in the `docker` group, which lets it control Docker and is equivalent to root. Keep Wings on machines you control.
+- 🛑 **Stopping Wings stops servers** gracefully (~30s each). Restarting panel does not affect running servers.
+- 🌐 **Wings = plain HTTP by default.** Private network or firewall to panel IP only.
+- 🔐 **Admins are trusted:** start command + egg downloads run on node.
+- 🔑 Passwords 8+ chars · Sessions 7 days · 10 failed logins / 5 min = blocked.
 
-**Discord and Slack.** Alerts page → *Send notifications*. Paste a webhook address (Discord: channel settings → Integrations → Webhooks; Slack: an Incoming Webhook). Only `discord.com`/`discordapp.com` and `hooks.slack.com` addresses are accepted. Messages never ping everyone. Up to 5 webhooks per user.
+---
 
-**Permission groups.** Users → *Permission groups*. A member of a group gets the group's permissions everywhere, not just on servers shared with them. Admin accounts always have every permission. Group members can never change an admin's password or role, or delete an admin, even with "Manage users".
+## 🩺 Troubleshooting
 
-**Themes and language.** Account page → *Appearance*. These choices are stored in your browser, so each device keeps its own setting.
+| Symptom | Fix |
+| :--- | :--- |
+| 🔴 Node offline / 502 | Wings running? Right port + same token? Firewall open to panel IP? |
+| 🎮 Server will not start | Console shows why: `could not start`, `port N in use`, program error |
+| 🔌 No free ports left | Nodes → Ports → add more |
+| ⚠️ Variable characters not allowed | Use only letters, digits and `_ . : / @ = , + -` in command values, or use env var |
+| ⬇️ Egg download fails | Check Wings console: HTTP error, blocked private IP, too large |
+| 🗄️ mysql client not installed | Install `mariadb-client` on panel machine |
+| 📧 Emails never arrive | Settings → Send test shows SMTP error, check panel URL, spam folder |
+| 🔒 Cert not issued | DNS / stray `AAAA`, ports 80/443 blocked, other web server. `journalctl -u caddy -n 40` |
+| 🔐 Cannot log in behind proxy | `trust_proxy: true` + proxy sends forwarded headers |
+| 💥 Panel will not start | `journalctl -u stratus-panel -n 50` · `node -v` needs 22.5+ |
 
-## Good to know
-
-- **Docker is used for servers that have a Docker image.** Eggs supply one (for example `eclipse-temurin:21-jre` for Minecraft). Memory, CPU and process limits are enforced for those servers. A server with no image runs as a plain process, so its limits are only partly enforced (see *Per-server limits*). Set an image on every server to get full isolation.
-- **Docker group = root.** The `wings` user is in the `docker` group, which lets it control Docker and is equivalent to root. Keep Wings on machines you control.
-- **Without Docker, servers on one node run as the same user** and can read each other's files. Use Docker mode for isolation.
-- **Stopping Wings stops your servers** (gracefully, up to about 30 seconds each). Restarting the panel does not affect running servers.
-- **Wings talks plain HTTP by default.** Keep it on a private network or firewall it to the panel's IP.
-- **Admins are trusted:** the start command and egg downloads you configure run on the node.
-- Passwords are at least 8 characters. Sessions last 7 days. After 10 failed logins from one IP in 5 minutes, further attempts are blocked for a while.
-
-## Troubleshooting
-
-| Symptom | Check |
-|---|---|
-| Node shows *offline* / "node is unreachable" | Is `wings` running? Right port and identical token on both sides? Firewall open to the panel's IP? |
-| Server will not start | The console shows why: `could not start`, `port N is already in use`, or the program's own error |
-| "this node has no free ports left" | Add more allocations under Nodes → Ports |
-| "variable X has characters that are not allowed inside the start command" | Use only letters, digits and `_ . : / @ = , +` - in values used in the command, or read the value from the environment instead |
-| Egg download fails | Wings' console for that server shows the reason (HTTP error, blocked private address, too large) |
-| "mysql/mariadb command-line client is not installed" | Install `mariadb-client` on the panel machine |
-| Emails never arrive | Settings → Send test shows the SMTP error; check the panel URL is set; look in spam |
-| HTTPS certificate not issued | DNS (including a stray `AAAA` record), ports 80/443 blocked, or another web server on them. Caddy retries by itself; `journalctl -u caddy -n 40` |
-| Cannot log in behind a proxy | `trust_proxy` must be `true`, and the proxy must send `X-Forwarded-Proto` and `X-Forwarded-Host` |
-| Panel will not start | `journalctl -u stratus-panel -n 50`; it needs Node 22.5+ (`node -v`) |
-
-## Run it by hand (for development)
+<details>
+<summary><b>🧪 Run it by hand (dev)</b></summary>
 
 ```bash
 mkdir -p /tmp/stratus && cd /tmp/stratus
@@ -260,15 +397,35 @@ echo '{"host":"127.0.0.1","port":8080,"data_dir":"/tmp/stratus/panel"}' > panel.
 WINGS_CONFIG=wings.json node /path/to/wings/wings.js &
 echo 'devpassword' | STRATUS_CONFIG=panel.json node --no-warnings /path/to/panel/server.js --create-admin admin
 STRATUS_CONFIG=panel.json node --no-warnings /path/to/panel/server.js --add-node dev http://127.0.0.1:9090 devtoken
-STRATUS_CONFIG=panel.json node --no-warnings /path/to/panel/server.js      # open http://127.0.0.1:8080
+STRATUS_CONFIG=panel.json node --no-warnings /path/to/panel/server.js
+# open http://127.0.0.1:8080
 ```
 
-## Status
+</details>
 
-**Tested** with automated checks against the real panel and Wings (a fake `mysql` client and fake SMTP servers stand in for those two): 138 API checks (permissions, eggs, allocations, port conflicts, downloads, API keys, databases, email over plain/STARTTLS/SSL, reset and invite flows, encryption at rest), 37 browser checks of the web UI, and an upgrade test from the previous version's database.
+---
 
-**Not tested:** the installer itself on a real server (systemd, package installation, the real Let's Encrypt request, MariaDB setup), a real MySQL/MariaDB server, a real mail provider, Docker mode, and ARM machines. Please try it on a spare server first (use Let's Encrypt staging for the HTTPS step).
+## 📊 Status
 
-**Server features limits:** history does not include player counts (needs a game-specific query); moving a server releases its extra ports; the crash and history settings live in the Settings tab, which only admins see.
+✅ **Tested:** 138 API checks (permissions, eggs, allocations, port conflicts, downloads, API keys, databases, email plain/STARTTLS/SSL, reset/invite, encryption at rest) + 37 browser checks + upgrade test.
 
-**Not included (compared with Pterodactyl):** multi-node resource over-allocation limits, CPU and process limits without Docker, email verification, a separate client/application API split (API keys act as their owner instead). Translations cover only the navigation and main headings; the rest of the panel is English.
+⚠️ **Not tested yet:** Installer on real server (systemd, packages, real Let's Encrypt, MariaDB setup), real MySQL, real mail provider, ARM.
+
+> [!WARNING]
+> Try it on a spare server first. Use staging for HTTPS.
+
+**Limits:** History does not include player counts. Moving a server releases extra ports, primary port reassigned. Crash/history settings in Settings tab, admins only. Translations cover navigation and main headings only, rest is English.
+
+**Not included vs Pterodactyl:** Multi-node over-allocation limits, email verification, separate client/app API split (keys act as owner).
+
+---
+
+<div align="center">
+
+<img src="https://capsule-render.vercel.app/api?type=waving&color=gradient&customColorList=12,26,42&height=130&section=footer&text=STRATUS%20PANEL&fontSize=32&fontColor=ffffff&desc=Lightweight.%20No%20dependencies.%20Just%20Node.&descSize=15" width="100%"/>
+
+<img src="https://img.shields.io/badge/Built%20with-Node.js-339933?style=for-the-badge&logo=nodedotjs&logoColor=white" />
+<img src="https://img.shields.io/badge/Powered%20by-SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white" />
+<img src="https://img.shields.io/badge/HTTPS%20by-Caddy-1F88C0?style=for-the-badge" />
+
+</div>
