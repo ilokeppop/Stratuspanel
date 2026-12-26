@@ -411,7 +411,7 @@ STRATUS_CONFIG=panel.json node --no-warnings /path/to/panel/server.js
 
 ✅ **Tested:** 138 API checks (permissions, eggs, allocations, port conflicts, downloads, API keys, databases, email plain/STARTTLS/SSL, reset/invite, encryption at rest) + 37 browser checks + upgrade test. Fake `mysql` + fake SMTP used for those two.
 
-⚠️ **Not tested yet:** Installer on real server (systemd, packages, real Let's Encrypt, MariaDB setup), real MySQL, real mail provider, Docker mode, ARM.
+❗ **Tested On Ubuntu 24 and 26 only:** Installer on real server (systemd, packages, real Let's Encrypt, MariaDB setup), real MySQL, real mail provider, Docker mode, ARM.
 
 > [!WARNING]
 > Try it on a spare server first. Use staging for HTTPS.
