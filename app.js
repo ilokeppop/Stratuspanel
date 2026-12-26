@@ -97,7 +97,7 @@ async function serversView() {
 async function newServerForm() {
   const [nodes, eggs] = await Promise.all([api('GET', '/nodes'), api('GET', '/eggs')]);
   if (!nodes.length) return h('div', { class: 'card' }, 'Add a ', h('a', { href: '#/nodes' }, 'node'), ' before creating servers.');
-  const f = { name: field('Server name'), owner: field('Owner username', { value: ME.username }), memory: field('Memory limit MB', { value: '1024' }), cmd: field('Start command, e.g. java -Xmx{{MEMORY}}M -jar {{JARFILE}} nogui'), image: field('Docker image (optional)'), stop_cmd: field('Console stop command (optional, e.g. stop)') };
+  const f = { name: field('Server name'), owner: field('Owner username', { value: ME.username }), memory: field('Memory limit MB', { value: '1024' }), cmd: field('Start command, e.g. java -Xmx{{MEMORY}}M -jar {{JARFILE}} nogui'), image: field('Docker image (optional)'), stop_cmd: field('Console stop command (optional, e.g. stop)'), cpu: field('CPU limit, % of one core (100 = one core, 0 = unlimited)', { value: '0' }), disk: field('Disk limit MB (0 = unlimited)', { value: '0' }), pids: field('Process limit (0 = unlimited)', { value: '0' }) };
   const eggSel = h('select', {}, h('option', { value: '' }, '— custom (no egg) —'), eggs.map((e) => h('option', { value: e.id }, `${e.nest} / ${e.name}`)));
   const nodeSel = h('select', {}, nodes.map((n) => h('option', { value: n.id }, n.name + (n.online ? '' : ' (offline)'))));
   const allocSel = h('select'), vars = h('div'); let varInputs = {};
@@ -108,9 +108,9 @@ async function newServerForm() {
     if (!e) return; f.memory.value = e.memory; f.cmd.value = e.cmd; f.image.value = e.image; f.stop_cmd.value = e.stop_cmd;
     for (const v of e.variables) { varInputs[v.key] = field(v.name, { value: v.default }); vars.append(h('label', { class: 'meta' }, `${v.name} (${v.key})${v.description ? ' - ' + v.description : ''}`), varInputs[v.key]); } });
   await loadAllocs();
-  return h('div', { class: 'card' }, h('h3', {}, 'New server'), f.name, f.owner, h('label', { class: 'meta' }, 'Egg (template)'), eggSel, h('label', { class: 'meta' }, 'Node'), nodeSel, allocSel, f.memory, f.cmd, f.image, f.stop_cmd, vars,
+  return h('div', { class: 'card' }, h('h3', {}, 'New server'), f.name, f.owner, h('label', { class: 'meta' }, 'Egg (template)'), eggSel, h('label', { class: 'meta' }, 'Node'), nodeSel, allocSel, f.memory, f.cmd, f.image, f.stop_cmd, h('div', { class: 'meta' }, 'Limits (CPU and process limits need Docker mode)'), f.cpu, f.disk, f.pids, vars,
     h('button', { onclick: act(async () => {
-      const body = { name: f.name.value, owner: f.owner.value, node_id: +nodeSel.value, memory: f.memory.value, cmd: f.cmd.value, image: f.image.value, stop_cmd: f.stop_cmd.value };
+      const body = { name: f.name.value, owner: f.owner.value, node_id: +nodeSel.value, memory: f.memory.value, cmd: f.cmd.value, image: f.image.value, stop_cmd: f.stop_cmd.value, cpu_limit: f.cpu.value, disk_limit: f.disk.value, pids_limit: f.pids.value };
       if (eggSel.value) { body.egg_id = +eggSel.value; body.env = Object.fromEntries(Object.entries(varInputs).map(([k, i]) => [k, i.value])); }
       if (allocSel.value === 'none') body.no_alloc = true; else if (allocSel.value !== 'auto') body.alloc_id = +allocSel.value;
       const r = await api('POST', '/servers', body); if (r.install_error) toast('Server created, but the egg install step failed: ' + r.install_error, true); location.hash = '#/s/' + r.id; }) }, 'Create'));
@@ -244,7 +244,7 @@ async function sharingTab(body, s) {
 
 async function settingsTab(body, s) {
   await automationCards(body, s);
-  const f = { name: field('Name', { value: s.name }), owner: field('Owner', { value: s.owner }), memory: field('Memory MB', { value: s.memory }), cmd: field('Start command', { value: s.cmd || '' }), image: field('Docker image', { value: s.image || '' }), stop_cmd: field('Stop command', { value: s.stop_cmd || '' }), db_limit: field('Database limit', { value: s.db_limit }) };
+  const f = { name: field('Name', { value: s.name }), owner: field('Owner', { value: s.owner }), memory: field('Memory MB', { value: s.memory }), cmd: field('Start command', { value: s.cmd || '' }), image: field('Docker image', { value: s.image || '' }), stop_cmd: field('Stop command', { value: s.stop_cmd || '' }), db_limit: field('Database limit', { value: s.db_limit }), cpu_limit: field('CPU limit, % of one core (0 = unlimited; Docker mode only)', { value: s.cpu_limit || 0 }), disk_limit: field('Disk limit MB (0 = unlimited)', { value: s.disk_limit || 0 }), pids_limit: field('Process limit (0 = unlimited; Docker mode or watchdog)', { value: s.pids_limit || 0 }) };
   const purge = h('input', { type: 'checkbox' });
   body.append(h('div', { class: 'card' }, h('h3', {}, 'Settings'), ...Object.values(f), h('p', { class: 'meta' }, 'Command, image and memory apply the next time the server starts. Use {{PORT}}, {{MEMORY}}, {{SERVER_IP}} and egg variables like {{JARFILE}} in the command.'),
     h('button', { onclick: act(async () => { await api('PATCH', '/servers/' + s.id, Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.value]))); toast('Saved'); }) }, 'Save')),
@@ -366,6 +366,8 @@ function plot(cv, data, max, color) {
   data.forEach((v, i) => { const px = (i / (data.length - 1)) * w, py = ht - (Math.min(v, max) / max) * (ht - 6) - 3; i ? x.lineTo(px, py) : x.moveTo(px, py); }); x.stroke();
 }
 async function statsTab(body, s) {
+  const d = await api('GET', `/servers/${s.id}`).then((x) => x.disk).catch(() => null);
+  if (d) body.append(h('div', { class: 'card' }, h('div', { class: 'meta' }, 'Disk used'), h('div', { class: 'big' }, `${d.used_mb} MB${d.limit_mb ? ' of ' + d.limit_mb + ' MB' : ' (no limit)'}`)));
   const hours = h('select', {}, [[1, 'Last hour'], [6, 'Last 6 hours'], [24, 'Last 24 hours'], [168, 'Last 7 days']].map(([v, l]) => h('option', { value: v }, l)));
   hours.value = '24'; const summary = h('div', { class: 'stats' }), cpuC = h('canvas', { class: 'chart' }), memC = h('canvas', { class: 'chart' });
   const stat = (label, val) => h('div', { class: 'card' }, h('div', { class: 'meta' }, label), h('div', { class: 'big' }, val));

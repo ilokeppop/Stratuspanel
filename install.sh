@@ -8,18 +8,61 @@ set -euo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NODE_MAJOR=22
 
-c_ok()   { printf '\033[32m%s\033[0m\n' "$*"; }
-c_info() { printf '\033[36m%s\033[0m\n' "$*"; }
-c_err()  { printf '\033[31m%s\033[0m\n' "$*" >&2; }
-die()    { c_err "Error: $*"; exit 1; }
+STRATUS_VERSION="2.0.0"
+LOG="${STRATUS_LOG:-/var/log/stratus-install.log}"
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RST=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'; C_RED=$'\033[31m'; C_GRN=$'\033[32m'
+  C_YEL=$'\033[33m'; C_BLU=$'\033[34m'; C_CYN=$'\033[36m'; C_VIO=$'\033[35m'
+else
+  C_RST=""; C_BOLD=""; C_DIM=""; C_RED=""; C_GRN=""; C_YEL=""; C_BLU=""; C_CYN=""; C_VIO=""
+fi
+SYM_OK="✔"; SYM_ERR="✖"; SYM_INFO="➜"; SYM_WARN="!"
+case "${LANG:-}${LC_ALL:-}" in *UTF-8*|*utf8*) ;; *) SYM_OK="+"; SYM_ERR="x"; SYM_INFO=">";; esac
+c_ok()   { printf '  %s%s%s %s\n' "$C_GRN" "$SYM_OK" "$C_RST" "$*"; }
+c_info() { printf '  %s%s%s %s\n' "$C_CYN" "$SYM_INFO" "$C_RST" "$*"; }
+c_err()  { printf '  %s%s%s %s\n' "$C_RED" "$SYM_ERR" "$C_RST" "$*" >&2; }
+die()    { c_err "$*"; echo "    ${C_DIM}log: $LOG${C_RST}" >&2; exit 1; }
+banner() {
+  printf '%s' "$C_CYN"
+  cat <<'ART'
+            .--.
+         .-(    ).
+        (___.__)__)            _____ _____ ____      _  _____ _   _ ____
+                              / ____|_   _|  _ \    / \|_   _| | | / ___|
+                              \___ \ | | | |_) |  / _ \ | | | | | \___ \
+                               ___) || | |  _ <  / ___ \| | | |_| |___) |
+                              |____/ |_| |_| \_\/_/   \_\_|  \___/|____/
+ART
+  printf '%s' "$C_RST"
+  printf '  %sGame server panel + node daemon%s   %sv%s%s\n' "$C_BOLD" "$C_RST" "$C_DIM" "$STRATUS_VERSION" "$C_RST"
+  printf '  %s─────────────────────────────────────────────────────────────%s\n\n' "$C_DIM" "$C_RST"
+}
+section() { printf '\n  %s%s %s%s\n' "$C_VIO$C_BOLD" "▌" "$1" "$C_RST"; }
+# step "message" command args...  -> spinner while it runs, output goes to the log
+step() {
+  local msg="$1"; shift; local rc i=0 frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'; [ "$SYM_OK" = "+" ] && frames='|/-\'
+  mkdir -p "$(dirname "$LOG")" 2>/dev/null || LOG=/tmp/stratus-install.log
+  printf '\n### %s  %s\n' "$(date '+%F %T')" "$msg" >>"$LOG"; local from; from=$(( $(wc -l <"$LOG") ))
+  if [ -t 1 ]; then
+    ( "$@" >>"$LOG" 2>&1 ) & local pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+      printf '\r  %s%s%s %s' "$C_CYN" "${frames:i++%${#frames}:1}" "$C_RST" "$msg"; sleep 0.12
+    done
+    wait "$pid"; rc=$?
+  else
+    echo "  ... $msg"; "$@" >>"$LOG" 2>&1; rc=$?
+  fi
+  if [ "$rc" -eq 0 ]; then printf '\r  %s%s%s %s\033[K\n' "$C_GRN" "$SYM_OK" "$C_RST" "$msg"
+  else printf '\r  %s%s%s %s\033[K\n' "$C_RED" "$SYM_ERR" "$C_RST" "$msg"; echo "    ${C_DIM}last lines of $LOG:${C_RST}" >&2; tail -n +$((from + 1)) "$LOG" | tail -n 8 | sed 's/^/    | /' >&2; exit 1; fi
+}
 ask() { local __v="$1" __q="$2" __d="${3-}" __a; if [ -n "$__d" ]; then read -r -p "$__q [$__d]: " __a || true; __a="${__a:-$__d}"; else read -r -p "$__q: " __a || true; fi; printf -v "$__v" '%s' "$__a"; }
 ask_yn() { local __a; read -r -p "$1 [$2]: " __a || true; __a="${__a:-$2}"; [[ "$__a" =~ ^[Yy] ]]; }
 ask_secret() {
   local __v="$1" __q="$2" __a __b
   while true; do
-    read -r -s -p "$__q: " __a || true; echo
+    read -r -s -p "$__q: " __a || die "No input received (is stdin closed?). Run the installer in a terminal."; echo
     [ "${#__a}" -ge 8 ] || { c_err "At least 8 characters, please."; continue; }
-    read -r -s -p "Repeat it: " __b || true; echo
+    read -r -s -p "Repeat it: " __b || die "No input received."; echo
     [ "$__a" = "$__b" ] && break || c_err "Does not match, try again."
   done
   printf -v "$__v" '%s' "$__a"
@@ -29,7 +72,24 @@ check_name() { [[ "$2" =~ ^[A-Za-z0-9_.-]{3,32}$ ]] || die "$1 must be 3-32 char
 check_path() { [[ "$2" =~ ^/[A-Za-z0-9_./-]*$ ]] || die "$1 must be an absolute path using only letters, digits and _ . / -"; }
 rand_hex() { openssl rand -hex "${1:-24}"; }
 
-[ "$(id -u)" -eq 0 ] || die "Run this installer as root (sudo bash install.sh)."
+usage() {
+  cat <<USAGE
+Stratus $STRATUS_VERSION installer
+
+  sudo bash install.sh              interactive install (panel, Wings, or both)
+  sudo bash install.sh --update     replace the code with this folder's copy, keep all data
+  bash install.sh --version         print the version
+  bash install.sh --help            show this help
+
+Log file: $LOG
+Set NO_COLOR=1 to turn off colours.
+USAGE
+}
+case "${1-}" in
+  -h|--help) usage; exit 0 ;;
+  -V|--version) echo "Stratus $STRATUS_VERSION"; exit 0 ;;
+esac
+[ "$(id -u)" -eq 0 ] || die "Run this installer as root: sudo bash install.sh"
 command -v systemctl >/dev/null || die "systemd is required."
 [ -d "$SRC/panel" ] && [ -d "$SRC/wings" ] || die "Run this from the folder that contains panel/ and wings/."
 
@@ -50,6 +110,21 @@ install_mariadb() {   # install_mariadb server|client
     local pm; pm="$(command -v dnf || command -v yum)"; if [ "$1" = server ]; then $pm install -y mariadb-server mariadb; else $pm install -y mariadb; fi
   elif command -v pacman >/dev/null && [ "$1" = client ]; then pacman -Sy --noconfirm --needed mariadb-clients
   else die "Cannot install MariaDB automatically on this system. Install a MySQL/MariaDB client yourself and add your database host in the panel's Settings."; fi
+}
+install_docker() {   # installs Docker Engine if missing, enables it at boot, starts it and checks that it answers
+  if ! command -v docker >/dev/null; then
+    c_info "Installing Docker Engine (official get.docker.com script)..."
+    curl -fsSL https://get.docker.com -o /tmp/get-docker.sh || die "Could not download the Docker installer. Check the internet connection."
+    sh /tmp/get-docker.sh || die "Docker installation failed. Install Docker manually and run the installer again."
+    rm -f /tmp/get-docker.sh
+  else
+    c_info "Docker is already installed: $(docker --version 2>/dev/null || echo unknown version)"
+  fi
+  systemctl enable --now docker >/dev/null 2>&1 || systemctl enable --now docker.service || die "Could not enable and start the Docker service."
+  local i
+  for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
+  docker info >/dev/null 2>&1 || die "Docker is installed but the daemon does not respond. See: journalctl -u docker -n 50"
+  c_ok "Docker is running and enabled at boot ($(docker --version))."
 }
 node_ok() { command -v node >/dev/null && node -e 'const[a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=5)?0:1)'; }
 install_node() {
@@ -133,14 +208,7 @@ if [ "${1-}" = "--update" ]; then
   c_ok "Updated."; exit 0
 fi
 
-cat <<'BANNER'
-
-  ╔═══════════════════════════════════════╗
-  ║   Stratus Panel installer             ║
-  ║   Panel + Wings (node daemon)         ║
-  ╚═══════════════════════════════════════╝
-
-BANNER
+banner
 echo "What do you want to install?"
 echo "  1) Panel only   (web UI + API)"
 echo "  2) Wings only   (a node that runs game servers)"
@@ -198,7 +266,7 @@ if [ "$DO_WINGS" = 1 ]; then
   if [ "$DO_PANEL" = 1 ]; then NODE_TOKEN="$(rand_hex 24)"; c_info "Generated a node token (the panel uses it automatically)."
   else ask NODE_TOKEN "Node token (empty = generate one)" ""; [ -n "$NODE_TOKEN" ] || NODE_TOKEN="$(rand_hex 24)"; fi
   [[ "$NODE_TOKEN" =~ ^[A-Za-z0-9_-]{16,}$ ]] || die "Token must be 16+ characters: letters, digits, _ -"
-  if ask_yn "Run game servers inside Docker containers (isolation + memory limits)?" "n"; then USE_DOCKER=1; fi
+  USE_DOCKER=1   # Docker is required for Wings: it isolates servers and enforces memory, CPU and process limits
 fi
 if [ "$DO_PANEL" = 1 ] && [ "$DO_WINGS" = 0 ]; then
   echo; c_info "== First node (optional) =="
@@ -212,15 +280,15 @@ fi
 echo; c_info "Summary"
 [ "$DO_PANEL" = 1 ] && echo "  Panel: $PANEL_DIR (data $PANEL_DATA) admin=$ADMIN_USER  $([ -n "$DOMAIN" ] && echo "https://$DOMAIN via Caddy + Let's Encrypt$([ "$LE_STAGING" = 1 ] && echo ' (STAGING)')" || echo "http://$PANEL_HOST:$PANEL_PORT")"
 [ "$DO_PANEL" = 1 ] && echo "  Databases: $([ "$DB_CHOICE" = 1 ] && echo 'install MariaDB here' || { [ "$DB_CHOICE" = 2 ] && echo 'MariaDB client only' || echo 'skipped'; })"
-[ "$DO_WINGS" = 1 ] && echo "  Wings: $WINGS_DIR (files $WINGS_DATA) on $WINGS_HOST:$WINGS_PORT docker=$([ "$USE_DOCKER" = 1 ] && echo yes || echo no)"
+[ "$DO_WINGS" = 1 ] && echo "  Wings: $WINGS_DIR (files $WINGS_DATA) on $WINGS_HOST:$WINGS_PORT docker=yes"
 ask_yn "Continue?" "y" || die "Cancelled."
 
 # --------------------------------------------------------------- dependencies
-echo; c_info "Installing system packages..."
-pkg_install "curl ca-certificates openssl tar xz-utils gzip" "curl ca-certificates openssl tar xz gzip" "curl ca-certificates openssl tar xz gzip"
-install_node; c_ok "Node.js $(node -v)"
-if [ "$DO_WINGS" = 1 ] && [ "$USE_DOCKER" = 1 ] && ! command -v docker >/dev/null; then
-  ask_yn "Docker is not installed. Install it with the official script from get.docker.com?" "y" && curl -fsSL https://get.docker.com | sh || die "Docker is required for Docker mode."
+section "Installing dependencies"
+step "Base system packages" pkg_install "curl ca-certificates openssl tar xz-utils gzip" "curl ca-certificates openssl tar xz gzip" "curl ca-certificates openssl tar xz gzip"
+step "Node.js 22" install_node; c_ok "Node.js $(node -v)"
+if [ "$DO_WINGS" = 1 ]; then
+  step "Docker Engine (enabled at boot)" install_docker
 fi
 
 # ----------------------------------------------------------------- the panel
@@ -277,7 +345,7 @@ fi
 if [ "$DO_WINGS" = 1 ]; then
   c_info "Installing Wings..."
   id wings >/dev/null 2>&1 || useradd --system --home "$WINGS_DATA" --shell /usr/sbin/nologin wings
-  [ "$USE_DOCKER" = 1 ] && usermod -aG docker wings
+  usermod -aG docker wings   # members of the docker group can control Docker, which is root-equivalent: the wings user is only used by the node daemon
   install -d -m 755 "$WINGS_DIR"; install -d -o wings -g wings -m 750 "$WINGS_DATA"; install -d -m 750 -g wings /etc/wings
   cp -r "$SRC/wings/." "$WINGS_DIR/"
   write_json /etc/wings/config.json "{\"token\":\"$NODE_TOKEN\",\"host\":\"$WINGS_HOST\",\"port\":$WINGS_PORT,\"data_dir\":\"$WINGS_DATA\",\"docker\":$([ "$USE_DOCKER" = 1 ] && echo true || echo false)}"
@@ -286,7 +354,8 @@ if [ "$DO_WINGS" = 1 ]; then
   cat > /etc/systemd/system/wings.service <<UNIT
 [Unit]
 Description=Wings (Stratus node daemon)
-After=network.target
+After=network.target docker.service
+Requires=docker.service
 
 [Service]
 User=wings
@@ -345,6 +414,8 @@ systemctl daemon-reload
 [ "$DO_PANEL" = 1 ] && systemctl enable --now stratus-panel.service
 sleep 2; FAIL=0
 if [ "$DO_WINGS" = 1 ]; then
+  systemctl is-active --quiet docker || { c_err "Docker is not running: journalctl -u docker -n 50"; FAIL=1; }
+  su -s /bin/sh wings -c 'docker info >/dev/null 2>&1' || { c_err "The wings user cannot reach Docker. Try: sudo systemctl restart docker wings"; FAIL=1; }
   curl -fsS -H "Authorization: Bearer $NODE_TOKEN" "http://127.0.0.1:$WINGS_PORT/health" >/dev/null 2>&1 \
     || { [ "$WINGS_HOST" != "0.0.0.0" ] && [ "$WINGS_HOST" != "127.0.0.1" ] && curl -fsS -H "Authorization: Bearer $NODE_TOKEN" "http://$WINGS_HOST:$WINGS_PORT/health" >/dev/null 2>&1; } \
     || { c_err "Wings is not answering. Check: journalctl -u wings -n 50"; FAIL=1; }
@@ -391,5 +462,14 @@ fi
 if [ -n "$DOMAIN" ]; then
   echo "  HTTPS:   Let's Encrypt certificate via Caddy, renewed automatically (about every 60 days). Ports 80 and 443 must stay open."
   [ "$LE_STAGING" = 1 ] && c_warn "  You chose STAGING: browsers will show a warning. For a real certificate, re-run the installer and answer 'n' to staging."
+fi
+if [ "$FAIL" = 0 ]; then
+  printf '\n  %s' "$C_GRN"
+  cat <<'DONE'
+  ╭──────────────────────────────────────────────╮
+  │   ✦  Stratus is online. Happy hosting!  ✦    │
+  ╰──────────────────────────────────────────────╯
+DONE
+  printf '%s\n' "$C_RST"
 fi
 exit "$FAIL"

@@ -48,6 +48,7 @@ addCol('users', 'email', "TEXT NOT NULL DEFAULT ''");
 addCol('servers', 'egg_id', 'INTEGER'); addCol('servers', 'env', "TEXT NOT NULL DEFAULT '{}'"); addCol('servers', 'alloc_id', 'INTEGER'); addCol('servers', 'db_limit', 'INTEGER NOT NULL DEFAULT 2');
 addCol('subusers', 'permissions', "TEXT NOT NULL DEFAULT ''");
 addCol('servers', 'auto_restart', 'INTEGER NOT NULL DEFAULT 0'); addCol('servers', 'expected', "TEXT NOT NULL DEFAULT 'offline'"); addCol('servers', 'restarts', 'INTEGER NOT NULL DEFAULT 0');
+addCol('servers', 'cpu_limit', 'INTEGER NOT NULL DEFAULT 0'); addCol('servers', 'disk_limit', 'INTEGER NOT NULL DEFAULT 0'); addCol('servers', 'pids_limit', 'INTEGER NOT NULL DEFAULT 0');
 db.exec('CREATE TABLE IF NOT EXISTS samples(server_id TEXT NOT NULL, ts INTEGER NOT NULL, cpu INTEGER NOT NULL, mem INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS samples_s ON samples(server_id, ts);');
 db.exec(`
 CREATE TABLE IF NOT EXISTS recovery_codes(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, hash TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
@@ -232,7 +233,7 @@ function fillTemplate(tpl, vars, what) {
 }
 function buildConfig(s) {
   const vars = serverVars(s), ports = all('SELECT ip,port FROM allocations WHERE server_id=? ORDER BY id', s.id).map((a) => ({ ip: a.ip, port: a.port }));
-  return { cmd: fillTemplate(s.cmd, vars, 'start command'), image: s.image, memory: s.memory, stop_cmd: s.stop_cmd, env: vars, ports };
+  return { cmd: fillTemplate(s.cmd, vars, 'start command'), image: s.image, memory: s.memory, stop_cmd: s.stop_cmd, env: vars, ports, cpu: s.cpu_limit || 0, disk: s.disk_limit || 0, pids: s.pids_limit || 0 };
 }
 const pushConfig = (s) => wings(s.node || getNode(s.node_id), 'POST', '/servers/' + s.id, buildConfig(s));
 const rawServer = (id) => one('SELECT * FROM servers WHERE id=?', id);
@@ -477,6 +478,7 @@ route('POST', '/api/servers', async (c) => {
   fillTemplate(s.cmd, { ...jparse(s.env, {}), SERVER_MEMORY: '1', MEMORY: '1', SERVER_ID: s.id, ...(alloc ? { SERVER_IP: alloc.ip, SERVER_PORT: String(alloc.port), PORT: String(alloc.port) } : {}) }, 'start command');
   tx(() => { exec('INSERT INTO servers(id,name,owner_id,node_id,egg_id,memory,cmd,image,stop_cmd,env,alloc_id,db_limit,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)', s.id, s.name, s.owner_id, s.node_id, s.egg_id, s.memory, s.cmd, s.image, s.stop_cmd, s.env, s.alloc_id, s.db_limit, s.created);
     if (alloc) exec('UPDATE allocations SET server_id=? WHERE id=?', s.id, alloc.id); });
+  const lim = limitsFrom(b, {}); exec('UPDATE servers SET cpu_limit=?,disk_limit=?,pids_limit=? WHERE id=?', lim.cpu_limit, lim.disk_limit, lim.pids_limit, s.id);
   try { await pushConfig(rawServer(s.id)); } catch (e) { exec('DELETE FROM servers WHERE id=?', s.id); throw e; }
   let install_error = null, installed = false; try { installed = await runInstall(rawServer(s.id), egg); } catch (e) { install_error = e.message; }
   record(c.user.id, s.id, `created server ${s.name}${egg ? ' (egg: ' + egg.name + ')' : ''}`); c.json({ id: s.id, installed, install_error }, 201);
@@ -486,7 +488,7 @@ route('GET', '/api/servers/:id', async (c) => {
   try { live = await wings(s.node, 'GET', '/servers/' + s.id, undefined, { timeout: 4000 }); delete live.lines; } catch {}
   const addr = one('SELECT ip,port FROM allocations WHERE id=?', s.alloc_id);
   c.json({ id: s.id, name: s.name, owner: s.owner, node: s.node.name, memory: s.memory, egg: (one('SELECT name FROM eggs WHERE id=?', s.egg_id) || {}).name || null, addr: addr ? `${addr.ip}:${addr.port}` : null,
-    cmd: s.is_owner ? s.cmd : undefined, image: s.image, stop_cmd: s.stop_cmd, db_limit: s.db_limit, auto_restart: !!s.auto_restart, restarts: s.restarts, can_manage: s.is_owner, permissions: s.permissions, ...live });
+    cmd: s.is_owner ? s.cmd : undefined, image: s.image, stop_cmd: s.stop_cmd, db_limit: s.db_limit, cpu_limit: s.cpu_limit, disk_limit: s.disk_limit, pids_limit: s.pids_limit, auto_restart: !!s.auto_restart, restarts: s.restarts, can_manage: s.is_owner, permissions: s.permissions, ...live });
 });
 route('PATCH', '/api/servers/:id', async (c) => {
   needPerm(c, 'servers.all'); const s = serverFor(c, c.params.id, 'owner'), b = await c.body();
@@ -495,6 +497,7 @@ route('PATCH', '/api/servers/:id', async (c) => {
   if (b.owner) { const o = one('SELECT id FROM users WHERE username=?', String(b.owner)); if (!o) throw bad('owner does not exist'); n.owner_id = o.id; }
   const row = { ...rawServer(s.id), ...n }; buildConfig(row);                       // validates the command template before saving
   exec('UPDATE servers SET name=?,memory=?,cmd=?,image=?,stop_cmd=?,owner_id=?,db_limit=? WHERE id=?', n.name, n.memory, n.cmd, n.image, n.stop_cmd, n.owner_id, n.db_limit, s.id);
+  const lim = limitsFrom(b, s); exec('UPDATE servers SET cpu_limit=?,disk_limit=?,pids_limit=? WHERE id=?', lim.cpu_limit, lim.disk_limit, lim.pids_limit, s.id);
   await pushConfig({ ...rawServer(s.id), node: s.node }); record(c.user.id, s.id, 'changed server settings'); c.json({ ok: true });
 });
 route('DELETE', '/api/servers/:id', async (c) => {
@@ -750,6 +753,18 @@ route('POST', '/api/servers/:id/transfer', async (c) => {
   record(c.user.id, s.id, `moved to node ${target.name}`); notify(c.user.id, `Moved ${s.name} to ${target.name}`); c.json({ ok: true, released_ports: Math.max(0, oldAllocs.length - 1) });
 });
 
+// ============================ per-server limits ============================
+// cpu_limit: percent of one core (100 = one core, 0 = unlimited). Enforced by Docker (--cpus) only.
+// disk_limit: MB of files in the server folder. Enforced on panel writes, uploads and imports, and by a Wings watchdog that stops the server.
+// pids_limit: max processes. Docker (--pids-limit), or the Wings watchdog without Docker.
+function limitsFrom(b, cur) {
+  const pick = (k, max) => {
+    if (b[k] === undefined || b[k] === null || b[k] === '') return cur[k] || 0;
+    const v = Number(b[k]); if (!Number.isInteger(v) || v < 0 || v > max) throw bad(`${k.replace('_', ' ')} must be a whole number from 0 to ${max}`); return v;
+  };
+  return { cpu_limit: pick('cpu_limit', 10000), disk_limit: pick('disk_limit', 10000000), pids_limit: pick('pids_limit', 100000) };
+}
+
 // ============================ panel & account features ============================
 const GLOBAL_PERMS = [['servers.create', 'Create servers'], ['servers.all', 'Full control of every server'], ['nodes.manage', 'Manage nodes and ports'],
   ['eggs.manage', 'Manage eggs and nests'], ['users.manage', 'Create and edit users'], ['settings.manage', 'Change panel settings and database hosts'], ['activity.all', "See everyone's activity"]];
@@ -873,7 +888,7 @@ async function handle(req, res) {
     json(obj, code = 200) { const d = JSON.stringify(obj); res.writeHead(code, { ...SEC, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(d), 'Cache-Control': 'no-store', ...(cookies.length ? { 'Set-Cookie': cookies } : {}) }); res.end(d); },
     setCookie(t) { cookies.push(`stratus_session=${t}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800${secure ? '; Secure' : ''}`); },
     clearCookie() { cookies.push('stratus_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict'); },
-    body() { return new Promise((ok, no) => { let n = 0; const ch = []; req.on('data', (d) => { n += d.length; if (n > 1048576) { no(new HttpError(413, 'body too large')); req.destroy(); } else ch.push(d); });
+    body() { return new Promise((ok, no) => { let n = 0; const ch = []; let big = false; req.on('data', (d) => { if (big) return; n += d.length; if (n > 1048576) { big = true; no(new HttpError(413, 'body too large')); } else ch.push(d); });
       req.on('end', () => { try { ok(ch.length ? JSON.parse(Buffer.concat(ch)) : {}); } catch { no(bad('invalid JSON')); } }); req.on('error', no); }); } };
   let r = null;
   for (const x of routes) { if (x.method !== req.method) continue; const m = x.re.exec(p); if (m) { r = x; ctx.params = { ...m.groups }; break; } }

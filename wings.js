@@ -7,7 +7,7 @@ const http = require('node:http'), https = require('node:https'), fs = require('
 const os = require('node:os'), crypto = require('node:crypto'), net = require('node:net'), dns = require('node:dns');
 const { spawn, execFile } = require('node:child_process');
 
-const VERSION = '1.0.0';
+const VERSION = '2.0.0';
 const CFG = JSON.parse(fs.readFileSync(process.env.WINGS_CONFIG || '/etc/wings/config.json', 'utf8'));
 const TOKEN = Buffer.from(CFG.token);
 const ROOT = path.join(CFG.data_dir || '/var/lib/wings', 'servers');
@@ -54,7 +54,7 @@ class Srv {
     for (const [k, v] of Object.entries(c.env || {})) if (/^[A-Z][A-Z0-9_]{0,39}$/.test(k) && !BAD_ENV.test(k)) env[k] = String(v).replace(/\0/g, '').slice(0, 1000);
     const ports = (Array.isArray(c.ports) ? c.ports : []).filter((p) => p && Number.isInteger(p.port) && p.port > 0 && p.port < 65536)
       .map((p) => ({ ip: /^([0-9.]+|[0-9a-fA-F:]+)$/.test(p.ip || '') ? p.ip : '0.0.0.0', port: p.port })).slice(0, 64);
-    this.cfg = { cmd: String(c.cmd || ''), image: String(c.image || ''), memory: Math.max(64, parseInt(c.memory) || 1024), stop_cmd: String(c.stop_cmd || ''), env, ports };
+    this.cfg = { cmd: String(c.cmd || ''), image: String(c.image || ''), memory: Math.max(64, parseInt(c.memory) || 1024), stop_cmd: String(c.stop_cmd || ''), env, ports, cpu: Math.max(0, parseInt(c.cpu) || 0), disk: Math.max(0, parseInt(c.disk) || 0), pids: Math.max(0, parseInt(c.pids) || 0) };
     fs.writeFileSync(path.join(this.dir, 'config.json'), JSON.stringify(this.cfg));
   }
   say(line) {
@@ -77,7 +77,7 @@ class Srv {
       if (this.dockerMode) {
         await run('docker', ['rm', '-f', this.container]);
         const pub = ports.flatMap((pt) => { const ip = pt.ip === '0.0.0.0' ? '' : (pt.ip.includes(':') ? `[${pt.ip}]:` : pt.ip + ':'); return ['-p', `${ip}${pt.port}:${pt.port}/tcp`, '-p', `${ip}${pt.port}:${pt.port}/udp`]; });
-        p = spawn('docker', ['run', '-i', '--rm', '--name', this.container, '-m', this.cfg.memory + 'm', '-v', this.data + ':/data', '-w', '/data',
+        p = spawn('docker', ['run', '-i', '--rm', '--name', this.container, '-m', this.cfg.memory + 'm', ...(this.cfg.cpu ? ['--cpus', String(this.cfg.cpu / 100)] : []), ...(this.cfg.pids ? ['--pids-limit', String(this.cfg.pids)] : []), '-v', this.data + ':/data', '-w', '/data',
           ...Object.entries(env).flatMap(([k, v]) => ['-e', `${k}=${v}`]), ...pub, this.cfg.image, ...argv], { stdio: ['pipe', 'pipe', 'pipe'] });
       } else {
         p = spawn(argv[0], argv.slice(1), { cwd: this.data, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
@@ -127,6 +127,27 @@ class Srv {
     try { this.proc.stdin.write(text + '\n'); this.say('> ' + text); return true; } catch { return false; }
   }
 
+  // ---- limits: disk (MB) and processes; CPU needs Docker (see README)
+  dirBytes(root, cap) {
+    let total = 0; const stack = [root];
+    while (stack.length) {
+      const d = stack.pop(); let ents; try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { continue; }
+      for (const e of ents) {
+        if (e.isSymbolicLink()) continue;
+        const fp = path.join(d, e.name);
+        if (e.isDirectory()) stack.push(fp);
+        else if (e.isFile()) { try { total += fs.statSync(fp).size; } catch {} }
+        if (total > cap) return total;
+      }
+    }
+    return total;
+  }
+  roomLeft() { if (!this.cfg.disk) return Infinity; const lim = this.cfg.disk * 1048576; return Math.max(0, lim - this.dirBytes(this.data, lim)); }
+  diskInfo() {
+    this._dc ||= { at: 0, v: null };
+    if (Date.now() - this._dc.at > 20000) { const used = this.dirBytes(this.data, Infinity); this._dc = { at: Date.now(), v: { used_mb: Math.round(used / 1048576 * 10) / 10, limit_mb: this.cfg.disk || 0 } }; }
+    return { used_mb: this._dc.v.used_mb, limit_mb: this.cfg.disk || 0 };   // limit is read live, usage is cached
+  }
   // jail: resolve through symlinks and make sure the result stays inside data/
   safe(rel, mustExist = true) {
     const base = fs.realpathSync(this.data);
@@ -188,11 +209,12 @@ setInterval(() => {
       let st; try { st = fs.readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch { continue; }
       const f = st.slice(st.lastIndexOf(')') + 2).split(' ');           // fields after "(comm) "
       const pgrp = +f[2], ticks = +f[11] + +f[12], rss = +f[21];
-      const g = groups.get(pgrp) || { ticks: 0, rss: 0 }; g.ticks += ticks; g.rss += rss; groups.set(pgrp, g);
+      const g = groups.get(pgrp) || { ticks: 0, rss: 0, n: 0 }; g.ticks += ticks; g.rss += rss; g.n++; groups.set(pgrp, g);
     } } catch {}
     const now = Date.now();
     for (const s of nat) {
       const g = groups.get(s.proc.pid); if (!g) continue;
+      if (s.cfg.pids && g.n > s.cfg.pids) { s.say(`[wings] process limit exceeded (${g.n} processes, limit ${s.cfg.pids}); stopping the server`); s.kill(); continue; }
       if (s.lastTicks) s.stats.cpu = Math.max(0, Math.round(((g.ticks - s.lastTicks.t) / TICKS) / ((now - s.lastTicks.at) / 1000) * 100));
       s.lastTicks = { t: g.ticks, at: now }; s.stats.mem = Math.round(g.rss * 4096 / 1048576);
     }
@@ -230,6 +252,8 @@ function filesOp(s, b) {
     const { full, base } = s.safe(b.path, false); const content = String(b.content ?? '');
     if (full === base || (fs.existsSync(full) && fs.statSync(full).isDirectory())) throw httpErr(400, 'that path is a folder');
     if (Buffer.byteLength(content) > MAX_EDIT) throw httpErr(413, 'content too large (limit 512 KiB)');
+    const before = fs.existsSync(full) && fs.statSync(full).isFile() ? fs.statSync(full).size : 0;
+    if (s.cfg.disk && Buffer.byteLength(content) - before > s.roomLeft()) throw httpErr(413, 'disk limit reached');
     fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, content); return { ok: true };
   }
   if (op === 'mkdir') { const { full } = s.safe(b.path, false); fs.mkdirSync(full, { recursive: true }); return { ok: true }; }
@@ -266,6 +290,7 @@ async function restoreBackup(s, file) {
   if (s.running) throw httpErr(409, 'stop the server before restoring');
   if (!BK_RE.test(file) || !fs.existsSync(path.join(bdir(s), file))) throw httpErr(404, 'backup not found');
   const problem = await checkArchive(path.join(bdir(s), file)); if (problem) throw httpErr(400, problem);
+  const need = await archiveBytes(path.join(bdir(s), file)); if (s.cfg.disk && need > s.cfg.disk * 1048576) throw httpErr(413, 'the backup is larger than the disk limit');
   for (const n of fs.readdirSync(s.data)) fs.rmSync(path.join(s.data, n), { recursive: true, force: true });
   const r = await run('tar', ['-xzf', path.join(bdir(s), file), '-C', s.data], { timeout: 3600000 });
   if (r.err) throw httpErr(500, 'restore failed: ' + r.stderr.slice(0, 200));
@@ -273,6 +298,12 @@ async function restoreBackup(s, file) {
 }
 
 // ---------------------------------------------------------------- server
+// total uncompressed size of an archive (from tar's listing)
+async function archiveBytes(file) {
+  const r = await run('tar', ['-tvzf', file], { timeout: 3600000 }); if (r.err) return 0; let t = 0;
+  for (const l of r.stdout.split('\n')) { const f = l.trim().split(/\s+/); if (f.length > 5 && /^-/.test(f[0])) t += Number(f[2]) || 0; }
+  return t;
+}
 // Refuse archives containing symlinks or hard links (they could point outside the server folder).
 async function checkArchive(file) {
   const r = await run('tar', ['-tvzf', file], { timeout: 3600000 });
@@ -302,7 +333,7 @@ async function handle(req, res) {
   const sub = p[2];
 
   if (p.length === 2) {
-    if (m === 'GET') return send(res, { ...s.status(), lines: s.log.slice(-200) });
+    if (m === 'GET') return send(res, { ...s.status(), disk: s.diskInfo(), lines: s.log.slice(-200) });
     if (m === 'POST') { s.saveCfg(await readJson(req)); return send(res, { ok: true }); }
     if (m === 'DELETE') { await s.kill(); if (q.get('purge') === '1') { fs.rmSync(s.dir, { recursive: true, force: true }); fs.rmSync(bdir(s), { recursive: true, force: true }); } servers.delete(s.id); return send(res, { ok: true }); }
   }
@@ -338,6 +369,7 @@ async function handle(req, res) {
     if (!fs.existsSync(src)) throw httpErr(404, 'import file not found');
     const problem = await checkArchive(src);
     if (problem) { fs.rmSync(src, { force: true }); throw httpErr(400, problem); }
+    const need = await archiveBytes(src); if (s.cfg.disk && need > s.cfg.disk * 1048576) { fs.rmSync(src, { force: true }); throw httpErr(413, `the files are ${Math.ceil(need / 1048576)} MB, over the disk limit of ${s.cfg.disk} MB`); }
     for (const n of fs.readdirSync(s.data)) if (n !== name) fs.rmSync(path.join(s.data, n), { recursive: true, force: true });
     const r = await run('tar', ['-xzf', src, '-C', s.data], { timeout: 3600000 });
     fs.rmSync(src, { force: true });
@@ -348,12 +380,20 @@ async function handle(req, res) {
   if (sub === 'upload' && m === 'PUT') {
     const name = String(q.get('name') || '').replace(/[\\/]/g, ''); if (!name || name === '.' || name === '..') throw httpErr(400, 'bad file name');
     const dir = s.safe(q.get('path') || '', true); const target = s.safe((dir.rel ? dir.rel + '/' : '') + name, false);
-    let n = 0; const out = fs.createWriteStream(target.full);
+    const room = s.roomLeft(); let n = 0, over = null; const out = fs.createWriteStream(target.full);
     return new Promise((resolve) => {
-      const fail = (code, msg) => { out.destroy(); fs.rm(target.full, { force: true }, () => {}); if (!res.headersSent) send(res, { error: msg }, code); resolve(); };
-      req.on('data', (c) => { n += c.length; if (n > MAX_UPLOAD) { req.destroy(); fail(413, 'file too large'); } });
-      req.on('error', () => fail(400, 'upload aborted')); out.on('error', () => fail(500, 'write failed'));
-      out.on('finish', () => { send(res, { ok: true, size: n }); resolve(); }); req.pipe(out);
+      out.on('error', () => { over = over || 'write failed'; });
+      req.on('data', (c) => { n += c.length; if (!over && (n > MAX_UPLOAD || n > room)) { over = n > room ? 'disk limit reached' : 'file too large'; req.unpipe(out); out.destroy(); req.resume(); } });
+      req.on('error', () => { over = over || 'upload aborted'; out.destroy(); fs.rm(target.full, { force: true }, () => {}); resolve(); });
+      req.on('end', () => {
+        const finish = () => {
+          if (over) { fs.rmSync(target.full, { force: true }); send(res, { error: over }, over === 'disk limit reached' || over === 'file too large' ? 413 : 500); }
+          else send(res, { ok: true, size: n });
+          resolve();
+        };
+        if (over) return finish(); out.end(finish);
+      });
+      req.pipe(out);
     });
   }
   if (sub === 'download' && m === 'GET') {
@@ -371,6 +411,14 @@ async function handle(req, res) {
   }
   send(res, { error: 'not found' }, 404);
 }
+async function watchDisk() {
+  for (const s of servers.values()) {
+    if (!s.running || !s.cfg.disk) continue;
+    const limit = s.cfg.disk * 1048576;
+    if (s.dirBytes(s.data, limit) > limit) { s.say(`[wings] disk limit exceeded (${s.cfg.disk} MB); stopping the server`); await s.stop(); }
+  }
+}
+setInterval(() => watchDisk().catch(() => {}), CFG.watch_interval_ms || 30000).unref();
 const onRequest = (req, res) => handle(req, res).catch((e) => { if (!res.headersSent) send(res, { error: e.message || 'error' }, e.code >= 400 && e.code < 600 ? e.code : (e.code === 'ENOENT' ? 404 : 500)); else res.end(); });
 
 for (const id of fs.readdirSync(ROOT)) if (ID_RE.test(id) && fs.statSync(path.join(ROOT, id)).isDirectory()) getSrv(id, true).loadCfg();
